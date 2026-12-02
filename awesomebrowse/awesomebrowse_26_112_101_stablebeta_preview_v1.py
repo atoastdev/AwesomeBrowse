@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-AwesomeBrowse 2  (2.1.21-Renovo Hotfix)
+AwesomeBrowse  (26.112.101-stablebeta-preview-v1)
 A clean, themeable, Chromium-based browser built on Qt WebEngine.
 
     pip install -r requirements.txt   # PyQt6, PyQt6-WebEngine, psutil (QtMultimedia is included with PyQt6)
-    python awesomebrowse_2.1.21_renovo_hotfix.py [url ...] [--private] [--profile ID] [--safe-mode]
+    python awesomebrowse_26_112_101_stablebeta_preview_v1.py [url ...] [--private] [--profile ID] [--safe-mode]
 """
 from __future__ import annotations
 
 import copy
+import ast
+import hashlib
 import hmac
+import importlib.util
+import ipaddress
 import io
 import json
 import math
@@ -19,15 +23,19 @@ import random
 import re
 import secrets
 import shutil
+import sqlite3
+import subprocess
 import sys
 import time
 import uuid
+from html.parser import HTMLParser
 from pathlib import Path
 from string import Template
-from html import escape as html_escape
-from urllib.parse import quote_plus
+from html import escape as html_escape, unescape as html_unescape
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit
+import xml.etree.ElementTree as ET
 
-from PyQt6.QtCore import (QBuffer, QByteArray, QCoreApplication, QEasingCurve, QEvent, QEventLoop, QFile, QIODevice,
+from PyQt6.QtCore import (QBuffer, QByteArray, QCoreApplication, QDateTime, QEasingCurve, QEvent, QEventLoop, QFile, QIODevice,
                           QMarginsF, QObject, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, QStandardPaths,
                           QStringListModel, Qt, QThread, QTimer, QUrl, QVariantAnimation, pyqtSignal,
                           pyqtSlot)
@@ -35,7 +43,7 @@ from PyQt6.QtGui import (QAction, QColor, QDesktopServices, QFontMetrics, QIcon,
                          QLinearGradient, QMovie, QPageLayout, QPageSize, QPainter, QPainterPath, QPalette, QPen,
                          QPixmap, QTextCursor, QPolygonF, QShortcut)
 from PyQt6.QtSvg import QSvgRenderer
-from PyQt6.QtNetwork import QAuthenticator, QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtNetwork import QAuthenticator, QNetworkAccessManager, QNetworkCookie, QNetworkReply, QNetworkRequest
 from PyQt6.QtPrintSupport import QPrintPreviewWidget, QPrinter, QPrinterInfo
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineCore import (QWebEngineContextMenuRequest, QWebEngineDownloadRequest,
@@ -54,13 +62,71 @@ from PyQt6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QCompleter, 
                              QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                              QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
                              QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QTabBar,
-                             QToolButton, QVBoxLayout, QWidget, QWidgetAction)
+                             QToolButton, QVBoxLayout, QWidget, QWidgetAction, QDialogButtonBox,
+                             QKeySequenceEdit)
 
-APP_NAME = "AwesomeBrowse 2"
-SPACE_EDITION = os.environ.get("AWESOMEBROWSE_EDITION", "stable").strip().lower() == "space"
-APP_VERSION = "2.1.21-Renovo (Hotfix)"
+APP_NAME = "AwesomeBrowse"
+APP_VERSION = "26.112.101-stablebeta-preview-v1"
 SCHEME = "awesome"
 NEWTAB = "awesome://newtab"
+
+
+def load_native_extension_manifest() -> dict[str, dict]:
+    """Load the pinned download catalog shipped beside this application."""
+    path = Path(__file__).resolve().parent / "native_extensions_manifest.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != 1 or not isinstance(payload.get("extensions"), list):
+            return {}
+        records = {}
+        for item in payload["extensions"]:
+            if not isinstance(item, dict):
+                continue
+            extension_id = item.get("id")
+            filename = item.get("filename")
+            digest = item.get("sha256")
+            name, description, version, raw_url = (item.get(key) for key in ("name", "description", "version", "url"))
+            parts = urlsplit(raw_url if isinstance(raw_url, str) else "")
+            query = dict(parse_qsl(parts.query, keep_blank_values=True))
+            if (not isinstance(extension_id, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,48}", extension_id)
+                    or filename != extension_id + ".py" or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not all(isinstance(value, str) and value.strip() for value in (name, description, version))
+                    or parts.scheme != "https" or parts.hostname != "drive.google.com"
+                    or parts.path != "/uc" or query.get("export") != "download"
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{10,100}", query.get("id", ""))):
+                continue
+            records[extension_id] = {**item, "url": raw_url}
+        return records
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+NATIVE_EXTENSION_MANIFEST = load_native_extension_manifest()
+
+
+class _DriveDownloadFormParser(HTMLParser):
+    """Read the small Drive virus-scan confirmation form without executing HTML."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.action = ""
+        self.fields: dict[str, str] = {}
+        self.in_download_form = False
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag.lower() == "form" and attributes.get("id") == "download-form":
+            self.action = attributes.get("action", "")
+            self.in_download_form = True
+        elif tag.lower() == "input" and self.in_download_form and attributes.get("type", "").lower() == "hidden":
+            name, value = attributes.get("name"), attributes.get("value", "")
+            if name and len(name) <= 80 and len(value) <= 2048:
+                self.fields[name] = value
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "form":
+            self.in_download_form = False
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  Static data
@@ -83,9 +149,14 @@ DEFAULT_WIDGETS = [
     ("YouTube", "https://www.youtube.com"), ("GitHub", "https://github.com"),
     ("Reddit", "https://www.reddit.com"), ("Wikipedia", "https://www.wikipedia.org"),
     ("Gmail", "https://mail.google.com"), ("Maps", "https://maps.google.com"),
+    ("News", "https://www.bbc.com/news"),
 ]
-if SPACE_EDITION:
-    DEFAULT_WIDGETS.insert(0, ("AwesomeSpace", "awesome://space"))
+
+DEFAULT_NEWS_FEEDS = [
+    {"name": "BBC World", "url": "https://feeds.bbci.co.uk/news/world/rss.xml"},
+    {"name": "NPR World", "url": "https://feeds.npr.org/1004/rss.xml"},
+    {"name": "The Guardian", "url": "https://www.theguardian.com/world/rss"},
+]
 
 TRACKER_DOMAINS = (
     "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
@@ -430,6 +501,10 @@ QFrame#mini QToolButton { border-radius: 15px; }
 """)
 
 
+def is_legacy_edition(edition: str) -> bool:
+    return edition in ("legacy", "renovo_legacy")
+
+
 def build_qss(t: dict, edition: str = "nightly") -> str:
     t2 = dict(t, surface_a=rgba(t["surface"], 0.8), border_a=rgba(t["border"], 0.9),
               glass=rgba(t["surface"], 0.42), glass_border=rgba(t["text"], 0.25),
@@ -437,7 +512,7 @@ def build_qss(t: dict, edition: str = "nightly") -> str:
     q = QSS.safe_substitute(**t2)
     if edition == "stable":
         q += PILL_QSS.safe_substitute(**t2)
-    elif edition == "legacy":
+    elif is_legacy_edition(edition):
         q += LEGACY_QSS.safe_substitute(**t2)
     return q + MINI_QSS.safe_substitute(**t2)
 
@@ -767,6 +842,40 @@ def _wall_for_theme(key: str) -> str:
     rng = random.Random(sum(ord(c) for c in key) * 7)
     top = _mix(bg, "#000000", 0.28) if dark else _mix(c3, "#ffffff", 0.55)
     bot = _mix(c1, bg, 0.6) if dark else _mix(c1, "#ffffff", 0.7)
+    if style == "cats":
+        body = f'<rect width="1920" height="1080" fill="{bg}"/>'
+        for x, y, r, colr in ((250, 235, 96, c1), (790, 720, 138, c2), (1460, 330, 116, c3),
+                              (1740, 850, 82, c1), (240, 910, 72, c3), (1170, 1020, 66, c1)):
+            body += (f'<g transform="translate({x} {y})" opacity=".62"><path d="M{-r*.72:.0f} {-r*.24:.0f} L{-r*.55:.0f} {-r:.0f} L{-r*.03:.0f} {-r*.56:.0f} '
+                     f'Q0 {-r*.68:.0f} {r*.03:.0f} {-r*.56:.0f} L{r*.55:.0f} {-r:.0f} L{r*.72:.0f} {-r*.24:.0f} '
+                     f'A{r} {r} 0 1 1 {-r*.72:.0f} {-r*.24:.0f}" fill="{colr}"/>'
+                     f'<ellipse cx="{-r*.35:.1f}" cy="0" rx="{r*.08:.1f}" ry="{r*.13:.1f}" fill="{bg}"/>'
+                     f'<ellipse cx="{r*.35:.1f}" cy="0" rx="{r*.08:.1f}" ry="{r*.13:.1f}" fill="{bg}"/>'
+                     f'<path d="M-12 24 Q0 34 12 24 M-42 25 L-95 17 M-42 38 L-91 49 M42 25 L95 17 M42 38 L91 49" fill="none" stroke="{bg}" stroke-width="7" stroke-linecap="round"/></g>')
+        return _svg("", body)
+    if style == "snake":
+        body = f'<rect width="1920" height="1080" fill="{bg}"/>'
+        for i, (d, colr) in enumerate((("M-120 350 C180 40 440 650 730 355 S1280 80 1570 365 S1880 650 2050 370", c1),
+                                       ("M-140 750 C180 430 460 1030 760 750 S1310 430 1600 750 S1900 1030 2070 740", c2),
+                                       ("M300 -100 C620 130 920 250 1130 30 S1580 -60 1790 160", c3))):
+            body += f'<path d="{d}" fill="none" stroke="{colr}" stroke-opacity=".24" stroke-width="{94-i*12}" stroke-linecap="round"/>'
+            body += f'<path d="{d}" fill="none" stroke="#ffffff" stroke-opacity=".12" stroke-width="8" stroke-linecap="round"/>'
+        for x, y, colr in ((720, 355, c1), (1590, 750, c2), (1125, 30, c3)):
+            body += f'<ellipse cx="{x}" cy="{y}" rx="45" ry="31" fill="{colr}" opacity=".8"/><circle cx="{x+12}" cy="{y-7}" r="5" fill="{bg}"/>'
+        return _svg("", body)
+    if style in ("nature", "wild"):
+        body = f'<rect width="1920" height="1080" fill="{bg}"/>'
+        for i in range(30):
+            x, y = rng.randint(-100, 2020), rng.randint(-100, 1180)
+            size = rng.randint(48, 190)
+            colr = (c1, c2, c3)[i % 3]
+            turn = rng.randint(-65, 65)
+            if style == "nature":
+                body += (f'<g transform="translate({x} {y}) rotate({turn})" opacity=".32"><path d="M0 0 C{-size} {-size} {size} {-size} 0 0 '
+                         f'C{size} {size} {-size} {size} 0 0Z" fill="{colr}"/><path d="M0 0 L0 {-size*.78:.0f}" stroke="{bg}" stroke-opacity=".65" stroke-width="5"/></g>')
+            else:
+                body += f'<circle cx="{x}" cy="{y}" r="{size}" fill="{colr}" opacity=".2"/><circle cx="{x+size*.55:.0f}" cy="{y-size*.16:.0f}" r="{size*.12:.0f}" fill="{bg}" opacity=".55"/>'
+        return _svg("", body)
     if style == "blobs":
         base = _mix(bg, "#000000", 0.18) if dark else _mix(bg, "#ffffff", 0.35)
         op = ".6" if dark else ".7"
@@ -881,6 +990,7 @@ def default_config(name: str, color: str, theme: str, engine: str) -> dict:
         "avatar_image": "", "edition": "stable", "mini_player": False,
         "show_clock": True, "show_widgets": True, "clock_24h": True,
         "widgets": [{"id": uuid.uuid4().hex[:8], "name": n, "url": u} for n, u in DEFAULT_WIDGETS],
+        "news_enabled": True, "news_feeds": copy.deepcopy(DEFAULT_NEWS_FEEDS),
         "bookmarks": [], "history": [], "downloads": [], "session": [],
     }
 
@@ -1111,10 +1221,13 @@ def strip_tracking(url: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(keep)))
 
 
-def chromium_flags(ram: dict, safe: bool) -> str:
+def chromium_flags(ram: dict, safe: bool, proxy_server: str = "") -> str:
     flags = ["--enable-gpu-rasterization", "--enable-zero-copy"]
     if ram.get("hard_cap") and not safe:
         flags.append(f"--js-flags=--max-old-space-size={max(512, int(ram.get('limit_mb', 4096)) // 6)}")
+    proxy_match = re.fullmatch(r"(?:https?|socks5)://(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})", str(proxy_server or ""))
+    if proxy_match and 1 <= int(proxy_match.group(1)) <= 65535:
+        flags.append("--proxy-server=" + proxy_server)
     return " ".join(flags)
 
 
@@ -1171,6 +1284,13 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
 #engmenu button:hover{background:var(--hover)}
 #engmenu button.on{color:var(--accent);font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,96px);gap:22px 18px;justify-content:center;width:min(920px,94vw)}
+.news{display:none;width:min(940px,94vw);margin-top:4px;padding:18px;border:1px solid var(--glass-border);border-radius:20px;background:var(--glass);backdrop-filter:blur(24px) saturate(1.2);box-shadow:0 14px 40px rgba(0,0,0,.2)}
+.news-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}.news-head h2{margin:0;font-size:17px;font-weight:650;flex:1}.news-head small{color:var(--sub)}
+.news-head button,.news-edit{height:30px;padding:0 11px;border:1px solid var(--glass-border);border-radius:9px;background:var(--glass-soft);color:var(--text);cursor:pointer}
+.news-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:9px}
+.news-item{display:block;min-height:78px;padding:12px 13px;border:1px solid var(--glass-border);border-radius:12px;background:var(--glass-soft);color:var(--text);transition:transform .15s,border-color .15s}
+.news-item:hover{transform:translateY(-2px);border-color:var(--accent)}.news-item small{display:block;color:var(--accent);font-size:11px;font-weight:650;margin-bottom:4px}.news-item b{font-size:13px;line-height:1.4;font-weight:550}
+.news-empty{padding:18px;color:var(--sub);text-align:center;font-size:13px}
 .tile{position:relative;width:96px;display:flex;flex-direction:column;align-items:center;gap:9px;color:#fff;transition:transform .15s}
 .tile:hover{transform:translateY(-3px)}
 .tile.drag{opacity:.35}
@@ -1246,6 +1366,7 @@ body.noanim *,body.noanim *:before{animation:none!important;transition:none!impo
     <div id="engmenu"></div>
   </form>
   <section class="grid" id="grid"></section>
+  <section id="news" class="news"><header class="news-head"><h2>Top stories</h2><small id="news-status">Loading news…</small><button id="news-refresh" title="Refresh news">↻ Refresh</button></header><div class="news-list" id="news-list"></div></section>
 </main></div>
 <button class="fab" id="fab"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Customize</button>
 <aside id="panel">
@@ -1257,6 +1378,9 @@ body.noanim *,body.noanim *:before{animation:none!important;transition:none!impo
   <div class="line"><span>Show clock</span><label class="switch"><input type="checkbox" id="tclock"><span></span></label></div>
   <div class="line"><span>24-hour time</span><label class="switch"><input type="checkbox" id="t24"><span></span></label></div>
   <div class="line"><span>Show shortcuts</span><label class="switch"><input type="checkbox" id="twid"><span></span></label></div>
+  <h4>Homepage news</h4>
+  <div class="line"><span>Show news widgets</span><label class="switch"><input type="checkbox" id="tnews"><span></span></label></div>
+  <button class="news-edit" id="manageNews">Manage RSS feeds…</button>
 </aside>
 <div id="modal"><form class="dlg" id="mf" autocomplete="off"><h3 id="mt">Add shortcut</h3>
   <label for="mn">Name</label><input class="text" id="mn" maxlength="30" placeholder="Wikipedia">
@@ -1268,7 +1392,7 @@ body.noanim *,body.noanim *:before{animation:none!important;transition:none!impo
 const S=__STATE__;
 let bridge=null;const queue=[];
 function ready(f){bridge?f():queue.push(f)}
-if(window.qt&&window.QWebChannel){new QWebChannel(qt.webChannelTransport,c=>{bridge=c.objects.bridge;queue.splice(0).forEach(f=>f())})}
+if(window.qt&&window.QWebChannel){new QWebChannel(qt.webChannelTransport,c=>{bridge=c.objects.bridge;bridge.newsReady.connect(renderNews);queue.splice(0).forEach(f=>f());loadNews()})}
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function set(k,v){S[k]=v;ready(()=>bridge.setSetting(k,JSON.stringify(v)))}
@@ -1278,7 +1402,11 @@ function paintWall(){const w=$('#wall');w.style.filter='none';w.style.background
 function tick(){const d=new Date(),g=d.getHours();let h=g;const m=String(d.getMinutes()).padStart(2,'0');
   h=S.clock_24h?String(h).padStart(2,'0'):(h%12||12);$('#clock').textContent=h+':'+m;
   $('#greet').textContent=(g<5?'Good night':g<12?'Good morning':g<18?'Good afternoon':'Good evening')+', '+S.name}
-function layout(){$('#hero').style.display=S.show_clock?'':'none';$('#grid').style.display=S.show_widgets?'':'none'}
+function layout(){$('#hero').style.display=S.show_clock?'':'none';$('#grid').style.display=S.show_widgets?'':'none';$('#news').style.display=S.news_enabled?'block':'none'}
+function renderNews(raw){let items=raw;try{if(typeof raw==='string')items=JSON.parse(raw)}catch(e){items=[]}items=Array.isArray(items)?items:[];
+  $('#news-status').textContent=items.length?`${items.length} headlines`:'No headlines loaded';
+  $('#news-list').innerHTML=items.length?items.map(x=>`<a class="news-item" href="${esc(x.url)}" target="_self"><small>${esc(x.source)}</small><b>${esc(x.title)}</b></a>`).join(''):'<div class="news-empty">No headlines yet. Check your connection or edit the RSS feeds in Customize.</div>'}
+function loadNews(){if(!S.news_enabled){$('#news-list').innerHTML='';return}$('#news-status').textContent='Loading news…';ready(()=>bridge.fetchNews(JSON.stringify(S.news_feeds||[])))}
 const eng=()=>S.engines.find(e=>e.id===S.search_engine)||S.engines[0];
 function looksUrl(t){return /^(https?|file|awesome):\/\//i.test(t)||(!/\s/.test(t)&&(/^[^\s\/]+\.[a-z]{2,}([\/?#:].*)?$/i.test(t)||/^localhost(:\d+)?([\/?#].*)?$/i.test(t)))}
 function go(t){t=t.trim();if(!t)return;let u;if(looksUrl(t))u=/^[a-z]+:\/\//i.test(t)?t:'https://'+t;else u=eng().url.replace('%s',encodeURIComponent(t));location.href=u}
@@ -1321,10 +1449,13 @@ function renderWps(){const el=$('#wps');
   $('#imp').onclick=()=>ready(()=>bridge.pickWallpaper(r=>{if(!r)return;const o=JSON.parse(r);if(o.error){alert(o.error);return}S.wallpaper=o.wallpaper;S.user_wallpapers=o.user_wallpapers;paintWall();renderWps()}))}
 function bind(id,key,fx){const el=$(id);el.checked=!!S[key];el.onchange=()=>{set(key,el.checked);fx&&fx()}}
 bind('#tclock','show_clock',layout);bind('#t24','clock_24h',tick);bind('#twid','show_widgets',layout);
+bind('#tnews','news_enabled',()=>{layout();loadNews()});
 function slider(id,key,vid,unit){const el=$(id);el.value=S[key];$(vid).textContent=S[key]+unit;el.oninput=()=>{S[key]=+el.value;$(vid).textContent=el.value+unit;paintWall()};el.onchange=()=>set(key,+el.value)}
 slider('#dim','wallpaper_dim','#dimv','%');slider('#blur','wallpaper_blur','#blurv',' px');
 $('#fab').onclick=()=>$('#panel').classList.add('open');
 $('#pclose').onclick=()=>$('#panel').classList.remove('open');
+$('#manageNews').onclick=()=>ready(()=>bridge.editNewsFeeds(raw=>{try{const r=JSON.parse(raw||'{}');if(r.ok){S.news_feeds=r.feeds;renderNews([]);loadNews()}else if(r.msg)alert(r.msg)}catch(e){alert('Could not update RSS feeds.')}}));
+$('#news-refresh').onclick=loadNews;
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){$('#panel').classList.remove('open');closeModal()}});
 $('#av').textContent=(S.avatar_emoji||S.name[0]||'?').toUpperCase();$('#av').style.background=S.color;$('#pname').textContent=S.name;$('.chip').title=S.description||'Profile settings';if(S.has_avatar){const a=$('#av');a.textContent='';a.style.background='url(awesome://avatar/a) center/cover'}if(S.animations===false)document.body.classList.add('noanim');
 paintWall();tick();setInterval(tick,5000);layout();paintEng();renderGrid();renderWps();$('#q').focus();
@@ -1425,7 +1556,9 @@ kbd{font:12px ui-monospace,Consolas,monospace;background:var(--surface2);border:
  <div class="card"><h3>Cookies and sign-ins</h3>
   <div class="row"><div class="t"><b>Stay signed in</b><small>Saves cookies between sessions so sites remember you. Takes effect after restarting the browser.</small></div><label class="switch"><input type="checkbox" data-key="keep_cookies"><span></span></label></div>
   <div class="row"><div class="t"><b>Block third-party cookies</b><small>Stops other sites from tracking you with cookies. Some embedded content may stop working.</small></div><label class="switch"><input type="checkbox" data-key="block_third_party_cookies"><span></span></label></div>
-  <div class="row"><div class="t"><b>See all cookies and site data</b><small>Review and remove cookies by site.</small></div><button class="btn" id="cookies">Manage cookies</button></div></div>
+  <div class="row"><div class="t"><b>See all cookies and site data</b><small>Review and remove cookies by site.</small></div><button class="btn" id="cookies">Manage cookies</button></div>
+  <div class="row"><div class="t"><b>Import from another browser</b><small>Copy available cookies, bookmarks, and browsing history from detected Chrome, Chromium, Brave, Opera GX, Firefox, and Zen profiles.</small></div><button class="btn primary" id="import-browser">Import browser data</button></div>
+  <div class="row"><small id="import-status" role="status" aria-live="polite"></small></div></div>
  <div class="card"><h3>Protection</h3>
   <div class="row"><div class="t"><b>Block ads and trackers</b><small>Blocks tracking beacons and analytics calls while allowing site scripts and styles to load.</small></div><label class="switch"><input type="checkbox" data-key="block_trackers"><span></span></label></div>
   <div class="row"><div class="t"><b>Send &ldquo;Do Not Track&rdquo; request</b></div><label class="switch"><input type="checkbox" data-key="send_dnt"><span></span></label></div></div>
@@ -1444,16 +1577,17 @@ kbd{font:12px ui-monospace,Consolas,monospace;background:var(--surface2);border:
 
 <section class="sec" data-s="experimental"><h2>Advanced</h2>
  <div class="card"><h3>Interface and features</h3>
-  <div class="row"><div class="t"><b>Interface style</b><small>Renovo uses floating tabs and the current layout. Classic keeps the earlier 2.1 layout. Legacy uses the classic 2.0 interface without the sidebar.</small></div><select data-key="edition"><option value="stable">2.1.21-Renovo Hotfix</option><option value="nightly">Classic 2.1</option><option value="legacy">Legacy 2.0</option></select></div>
+  <div class="row"><div class="t"><b>Browser version and look</b><small>RenovoBlue is the current stable beta preview. RenovoLegacy keeps the earlier 2.1.21 browser look.</small></div><select data-key="edition"><option value="stable">26.112.101-stablebeta-preview-v1</option><option value="renovo_legacy">2.1.21-RenovoLegacy</option></select></div>
   <div class="row"><div class="t"><b>Animations</b><small>Tab open and close, tab switching, panels and the new tab page. Turn off for a flatter, snappier feel.</small></div><label class="switch"><input type="checkbox" data-key="animations"><span></span></label></div>
   <div class="row"><div class="t"><b>Smooth scrolling</b><small>Takes effect on the next page load.</small></div><label class="switch"><input type="checkbox" data-key="smooth_scroll"><span></span></label></div>
   <div class="row"><div class="t"><b>Load restored tabs on demand</b><small>After a restart, tabs load only when you open them. Much faster startup and lower memory.</small></div><label class="switch"><input type="checkbox" data-key="lazy_restore"><span></span></label></div>
   <div class="row"><div class="t"><b>Remember zoom for each site</b></div><label class="switch"><input type="checkbox" data-key="zoom_per_site"><span></span></label></div>
+  <div class="row"><div class="t"><b>Browser proxy</b><small>HTTP, HTTPS, or SOCKS5 proxy for browser traffic. Changes take effect after restarting AwesomeBrowse.</small></div><input class="text" id="proxy-address" style="width:240px" placeholder="socks5://127.0.0.1:9050"><button class="btn" id="proxy-save">Save</button></div><div class="row"><small id="proxy-status" role="status" aria-live="polite"></small></div>
   <div class="row"><div class="t"><b>Open a sidebar panel at startup</b><small>A pinned rail starts collapsed. Press Ctrl+B or select a panel to open it.</small></div><label class="switch"><input type="checkbox" data-key="sidebar_open"><span></span></label></div>
   <div class="row"><div class="t"><b>Keep sidebar rail visible</b><small>Keep the thin icon rail on screen. Its panels still open and close when selected.</small></div><label class="switch"><input type="checkbox" data-key="sidebar_always_visible"><span></span></label></div></div>
 </section>
 
-<section class="sec" data-s="about"><h2>About AwesomeBrowse 2</h2>
+<section class="sec" data-s="about"><h2>About AwesomeBrowse RenovoBlue</h2>
  <div class="card"><table class="sc" id="about"></table></div>
  <div class="card"><h3>Keyboard shortcuts</h3><table class="sc">
  <tr><td>New tab / close tab / reopen</td><td><kbd>Ctrl</kbd> <kbd>T</kbd> &nbsp; <kbd>Ctrl</kbd> <kbd>W</kbd> &nbsp; <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd></td></tr>
@@ -1511,7 +1645,7 @@ $('#aadd').onclick=()=>{const svc=S.services.find(x=>x.id===$('#asvc').value);le
 paintAccounts();
 $('#eng').innerHTML=S.engines.map(e=>`<option value="${e.id}">${esc(e.label)}</option>`).join('');$('#eng').value=S.search_engine;
 let tf='all';
-function paintThemes(){$('#themes').innerHTML=S.theme_order.filter(k=>tf==='all'||S.theme_kinds[k]===tf).map(k=>{const t=TH[k];return `<div class="tc ${S.theme===k?'sel':''}" data-k="${k}"><div class="pv" style="background:${t.bg};border-color:${t.border}"><div class="pt"><i style="background:${t.surface}"></i><i style="background:${t.hover}"></i></div><div class="pb" style="background:${t.surface}"><b style="background:${t.surface2}"></b></div><div class="pc" style="background:linear-gradient(135deg,${t.accent},${t.bg})"><u style="background:${t.glass}"></u></div></div><span>${S.theme_labels[k]}</span></div>`}).join('');
+function paintThemes(){$('#themes').innerHTML=S.theme_order.filter(k=>tf==='all'||S.theme_kinds[k]===tf).map(k=>{const t=TH[k];return `<div class="tc ${S.theme===k?'sel':''}" data-k="${k}"><div class="pv" style="background:${t.bg};background-image:linear-gradient(135deg,${t.bg}33,${t.surface}22),url(awesome://wallpaper/theme/${encodeURIComponent(k)}.svg);background-size:cover;background-position:center;border-color:${t.border}"><div class="pt"><i style="background:${t.surface}"></i><i style="background:${t.hover}"></i></div><div class="pb" style="background:${t.surface}"><b style="background:${t.surface2}"></b></div><div class="pc" style="background:linear-gradient(135deg,${t.accent},${t.bg})"><u style="background:${t.glass}"></u></div></div><span>${S.theme_labels[k]}</span></div>`}).join('');
   $$('.tc').forEach(c=>c.onclick=()=>{S.theme=c.dataset.k;applyTheme(S.theme);save('theme',S.theme);paintThemes()})}
 $$('#tfilter button').forEach(b=>b.onclick=()=>{tf=b.dataset.f;$$('#tfilter button').forEach(x=>x.classList.toggle('on',x===b));paintThemes()});
 paintThemes();
@@ -1531,6 +1665,8 @@ function paintCookies(){const q=$('#cq').value.toLowerCase();const list=cookies.
   $('#ctotal').textContent=cookies.reduce((a,c)=>a+c.count,0)+' cookies from '+cookies.length+' sites';
   $$('#cbody [data-d]').forEach(b=>b.onclick=()=>ready(()=>{bridge.deleteCookies(b.dataset.d);cookies=cookies.filter(c=>c.domain!==b.dataset.d);paintCookies()}))}
 $('#cookies').onclick=()=>ready(()=>bridge.getCookies(r=>{cookies=JSON.parse(r);$('#cq').value='';paintCookies();$('#cm').classList.add('open')}));
+$('#import-browser').onclick=()=>ready(()=>bridge.importBrowserData(raw=>{try{const result=JSON.parse(raw||'{}');$('#import-status').textContent=result.msg||'Import finished.';$('#import-status').style.color=result.ok?'var(--accent)':''}catch(e){$('#import-status').textContent='Could not read the import result.'}}));
+$('#proxy-address').value=S.proxy_server||'';$('#proxy-save').onclick=()=>ready(()=>bridge.setBrowserProxy($('#proxy-address').value,raw=>{let r={};try{r=JSON.parse(raw||'{}')}catch(e){}$('#proxy-status').textContent=r.msg||'Could not update proxy.';$('#proxy-status').style.color=r.ok?'var(--accent)':'';if(r.ok)S.proxy_server=r.proxy||''}));
 $('#cq').oninput=paintCookies;$('#cmx').onclick=()=>$('#cm').classList.remove('open');
 $('#cm').onmousedown=e=>{if(e.target.id==='cm')$('#cm').classList.remove('open')};
 $('#cdelall').onclick=()=>ready(()=>{bridge.deleteCookies('');cookies=[];paintCookies()});
@@ -1564,9 +1700,21 @@ EXT_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title
 .empty{padding:60px 20px;text-align:center;color:var(--sub);border:1.5px dashed var(--border);border-radius:16px}
 .note{margin-top:28px;padding:18px 20px;border:1px solid var(--border);border-radius:14px;background:var(--surface);color:var(--sub);font-size:13.5px}
 .note b{color:var(--text)}
+.native-head{display:flex;align-items:center;gap:12px;margin:30px 0 10px}.native-head h2,.chrome-head h2{margin:0;font-size:19px;font-weight:650}.native-head p{margin:3px 0 0;color:var(--sub);font-size:13px}
+.native-card{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:17px;display:flex;flex-direction:column;gap:10px}
+.native-top{display:flex;align-items:flex-start;gap:12px}.native-icon{width:38px;height:38px;flex:none;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-size:18px;font-weight:700}
+.native-title{font-weight:650}.native-id{display:block;font-size:11px;color:var(--sub);margin-top:2px}.native-desc{color:var(--sub);font-size:13px;line-height:1.5;flex:1}
+.native-status{align-self:flex-start;border:1px solid var(--border);background:var(--surface2);color:var(--sub);border-radius:999px;padding:3px 9px;font-size:11px;font-weight:650}
+.native-status.on{color:#36bd86;border-color:rgba(54,189,134,.4)}.native-actions{display:flex;gap:8px;flex-wrap:wrap}.native-tools{display:flex;gap:7px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:10px}.native-tools-label{width:100%;color:var(--sub);font-size:11px}
+.native-message{min-height:20px;color:var(--sub);font-size:13px;margin:0 0 9px}.native-empty{grid-column:1/-1;padding:28px;text-align:center;color:var(--sub);border:1px dashed var(--border);border-radius:14px}
+.chrome-head{display:flex;align-items:center;gap:12px;margin:28px 0 8px}.chrome-head h2{flex:1}
 </style></head><body><div class="wrap">
-<div class="head"><h1>Extensions</h1><a class="btn" href="awesome://extensionstore">Browse the Awesome Extensions Store</a></div>
-<p class="lead">Add Chrome extensions to this profile. Each install shows its requested permissions and website access before it can run.</p>
+<div class="head"><h1>Manage Extensions</h1><a class="btn" href="awesome://extensionstore">Browse the Awesome Extensions Store</a></div>
+<p class="lead">Manage RenovoBlue native Python extensions and compatible Chrome extensions for this profile.</p>
+<div class="native-head"><div><h2>Native extensions</h2><p>Python extensions that use AwesomeBrowse's native browser APIs.</p></div><button class="btn" id="native-shortcuts">Manage shortcuts</button><button class="btn" id="nativefile">Install Python file…</button></div>
+<div class="native-message" id="native-msg" aria-live="polite"></div><div class="grid" id="native-list"></div>
+<div class="chrome-head"><h2>Chrome extensions</h2></div>
+<p class="lead">Chrome installs show their requested permissions and website access before they can run.</p>
 <div class="bar"><button class="btn primary" id="unpacked">Load unpacked folder</button><button class="btn" id="file">Install .crx or .zip</button></div>
 <div class="bar"><input class="text" id="store" placeholder="Chrome Web Store link or extension ID"><button class="btn" id="storego">Install from store</button></div>
 <div id="msg"></div>
@@ -1584,6 +1732,24 @@ if(window.qt&&window.QWebChannel){new QWebChannel(qt.webChannelTransport,c=>{bri
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function say(t,cls){const m=$('#msg');m.textContent=t;m.className=cls||''}
+function nativeSay(t,cls){const m=$('#native-msg');m.textContent=t;m.className='native-message '+(cls||'')}
+function nativeResult(raw){let r;try{r=JSON.parse(raw||'{}')}catch(e){nativeSay('Native extension action failed.','bad');return}nativeSay(r.msg||'',r.ok?'ok':'bad');if(r.refresh)setTimeout(()=>location.reload(),180);else renderNative()}
+function nativeAction(id,op){
+  if(op==='uninstall'&&!confirm('Uninstall this extension from the current profile?'))return;
+  const x=(S.native_extensions||[]).find(v=>v.id===id);if(!x)return;
+  ready(()=>{if(op==='install')bridge.installNativeExtension(id,nativeResult);
+  else if(op==='uninstall')bridge.uninstallNativeExtension(id,nativeResult);
+  else bridge.setNativeExtensionEnabled(id,op==='enable',nativeResult)})
+}
+function renderNative(){const L=$('#native-list'),rows=S.native_extensions||[];
+  if(S.private){L.innerHTML='<div class="native-empty">Native extensions are unavailable in private windows.</div>';return}
+  if(!rows.length){L.innerHTML='<div class="native-empty">No native Python extensions are installed. Choose a trusted .py file to add one.</div>';return}
+  L.innerHTML=rows.map(x=>`<article class="native-card" data-native-id="${esc(x.id)}"><div class="native-top"><span class="native-icon">${esc((x.name[0]||'✦').toUpperCase())}</span><div><span class="native-title">${esc(x.name)}</span><small class="native-id">${esc(x.id)} · Native Python</small></div></div><div class="native-desc">${esc(x.description)}</div><span class="native-status ${x.enabled?'on':''}">${x.enabled?'Enabled':x.installed?'Installed · disabled':'Not installed'}</span><div class="native-actions"><button class="btn primary" data-na="main">${x.installed?(x.enabled?'Disable':'Enable'):'Install'}</button><button class="btn danger" data-na="uninstall" ${x.installed?'':'disabled'}>Uninstall</button><button class="btn" data-na="settings">Settings &amp; tools</button></div>${x.actions&&x.actions.length?`<div class="native-tools"><span class="native-tools-label">Extension tools and settings</span>${x.actions.map(a=>`<button class="btn" data-tool="${a.index}">${esc(a.name)}</button>`).join('')}</div>`:''}</article>`).join('');
+  $$('#native-list [data-na=main]').forEach(b=>b.onclick=()=>{const x=rows.find(v=>v.id===b.closest('[data-native-id]').dataset.nativeId);nativeAction(x.id,x.installed?(x.enabled?'disable':'enable'):'install')});
+  $$('#native-list [data-na=uninstall]').forEach(b=>b.onclick=()=>nativeAction(b.closest('[data-native-id]').dataset.nativeId,'uninstall'));
+  $$('#native-list [data-na=settings]').forEach(b=>b.onclick=()=>{const id=b.closest('[data-native-id]').dataset.nativeId;ready(()=>bridge.manageNativeExtensionActions(id,nativeResult))});
+  $$('#native-list [data-tool]').forEach(b=>b.onclick=()=>ready(()=>bridge.triggerNativeExtensionAction(b.closest('[data-native-id]').dataset.nativeId,+b.dataset.tool,nativeResult)))
+}
 function render(){const L=$('#list');
   if(S.private){L.innerHTML='<div class="empty" style="grid-column:1/-1">Extensions are turned off in private windows.</div>';return}
   if(!S.extensions.length){L.innerHTML='<div class="empty" style="grid-column:1/-1">Nothing installed yet. Load an unpacked folder, pick a .crx file, or paste a Web Store link.</div>';return}
@@ -1602,9 +1768,11 @@ function render(){const L=$('#list');
 function result(r){if(!r)return;const o=JSON.parse(r);if(!o.msg)return;say(o.msg,o.ok?'ok':'bad')}
 $('#unpacked').onclick=()=>ready(()=>bridge.installUnpacked(result));
 $('#file').onclick=()=>ready(()=>bridge.installFile(result));
+$('#nativefile').onclick=()=>ready(()=>bridge.installNativeFile(nativeResult));
+$('#native-shortcuts').onclick=()=>ready(()=>bridge.manageNativeExtensionShortcuts(nativeResult));
 $('#storego').onclick=()=>{const v=$('#store').value.trim();if(!v)return;say('Contacting the Chrome Web Store\u2026');ready(()=>bridge.installStore(v))};
 $('#store').onkeydown=e=>{if(e.key==='Enter')$('#storego').click()};
-render();
+render();renderNative();
 </script></body></html>"""
 
 EXTENSION_STORE_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Awesome Extensions Store</title>
@@ -1628,25 +1796,53 @@ h1{font-size:clamp(32px,5vw,52px);line-height:1.05;letter-spacing:-.045em;margin
 .search input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:var(--text)}.search input::placeholder{color:var(--sub)}
 .search button{height:38px;padding:0 15px;border:0;border-radius:999px;background:var(--accent);color:var(--on-accent);font-weight:600}
 .section{display:flex;align-items:end;gap:16px;margin:38px 2px 14px}.section h2{margin:0;font-size:19px;letter-spacing:-.02em}.section p{margin:4px 0 0;color:var(--sub);font-size:13px}.section .pill{margin-left:auto;border:1px solid var(--glass-border);background:var(--glass-soft);border-radius:999px;padding:6px 10px;color:var(--sub);font-size:12px}
-.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .card{min-height:202px;padding:19px;border:1px solid var(--glass-border);border-radius:20px;background:var(--glass);backdrop-filter:blur(20px);box-shadow:0 12px 32px rgba(0,0,0,.11);display:flex;flex-direction:column;transition:transform .18s,border-color .18s}
 .card:hover{transform:translateY(-2px);border-color:rgba(255,255,255,.28)}
 .cardhead{display:flex;align-items:center;gap:12px}.icon{width:42px;height:42px;border-radius:14px;background:var(--accent-soft);display:grid;place-items:center;color:var(--accent);font-weight:700;font-size:18px}.card h3{font-size:15px;margin:0}.cardhead small{display:block;color:var(--sub);margin-top:3px}
-.card p{color:var(--sub);font-size:13px;line-height:1.55;margin:17px 0}
-.soon{margin-top:auto;align-self:flex-start;padding:5px 10px;border:1px solid var(--glass-border);border-radius:999px;color:var(--sub);background:var(--glass-soft);font-size:11px;font-weight:600;letter-spacing:.03em;text-transform:uppercase}
+.card p{color:var(--sub);font-size:13px;line-height:1.55;margin:15px 0;flex:1}
+.state{align-self:flex-start;padding:5px 10px;border:1px solid var(--glass-border);border-radius:999px;color:var(--sub);background:var(--glass-soft);font-size:11px;font-weight:650;letter-spacing:.03em;text-transform:uppercase}
+.state.on{color:#36bd86;border-color:rgba(54,189,134,.4)}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.actions button{height:34px;padding:0 14px;border:1px solid var(--glass-border);border-radius:9px;background:var(--glass-soft);color:var(--text);cursor:pointer;font-weight:600}
+.actions button.primary{background:var(--accent);border-color:transparent;color:var(--on-accent)}
+.actions button.danger{color:#ff6b6b}
+.actions button:disabled{opacity:.45;cursor:default}
+.card-tools{display:flex;gap:7px;flex-wrap:wrap;border-top:1px solid var(--glass-border);padding-top:11px;margin-top:4px}.card-tools small{width:100%;color:var(--sub);font-size:11px}.card-tools button{height:30px;padding:0 11px;border:1px solid var(--glass-border);border-radius:8px;background:var(--glass-soft);color:var(--text);cursor:pointer}
+.empty{grid-column:1/-1;padding:50px 20px;text-align:center;color:var(--sub);border:1px dashed var(--glass-border);border-radius:18px;background:var(--glass-soft)}
+.notice{min-height:22px;margin:12px 2px 0;color:var(--sub);font-size:13px}.notice.bad{color:#ff6b6b}.notice.ok{color:#36bd86}
 .foot{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:24px;padding:17px 20px;border:1px solid var(--glass-border);border-radius:18px;background:var(--glass-soft);backdrop-filter:blur(16px);color:var(--sub);font-size:13px}
 @media(max-width:760px){.page{padding:24px 16px 44px}.hero{padding:30px 24px}.grid{grid-template-columns:1fr}.foot{align-items:flex-start;flex-direction:column}}
 </style></head><body><main class="page">
-<header class="top"><span class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h3a2 2 0 1 1 4 0h2a3 3 0 0 1 3 3v2a2 2 0 1 1 0 4v3a3 3 0 0 1-3 3h-3a2 2 0 1 1-4 0H7a3 3 0 0 1-3-3v-3a2 2 0 1 0 0-4V7a3 3 0 0 1 3-3z"/></svg></span><span class="wordmark">AwesomeBrowse<small>Extensions Store</small></span><a class="btn" href="awesome://extensions">Manage installed</a></header>
-<section class="hero"><span class="eyebrow"><i class="dot"></i> A new place for your browser</span><h1>Make your browser<br>more yours.</h1><p class="lead">Discover tools that help you focus, create, and get more from the web. The Awesome Extensions Store is being prepared for launch.</p><form class="search" onsubmit="return false"><input disabled placeholder="Search extensions — coming soon" aria-label="Search extensions"><button type="button" disabled>Search</button></form></section>
-<div class="section"><div><h2>Coming to AwesomeBrowse</h2><p>A thoughtful extension experience is on the way.</p></div><span class="pill">Store preview</span></div>
-<section class="grid" aria-label="Upcoming store features">
- <article class="card"><div class="cardhead"><span class="icon">✦</span><div><h3>Useful extensions</h3><small>Curated for everyday browsing</small></div></div><p>Find tools for productivity, creativity, accessibility, and more in one clear catalogue.</p><span class="soon">Coming soon</span></article>
- <article class="card"><div class="cardhead"><span class="icon">⌕</span><div><h3>Clear permissions</h3><small>Know what an extension can access</small></div></div><p>Review the sites and browser features an extension requests before you install it.</p><span class="soon">Coming soon</span></article>
- <article class="card"><div class="cardhead"><span class="icon">◇</span><div><h3>Simple installs</h3><small>Find and manage in one place</small></div></div><p>Browse trusted listings and manage your installed extensions from a consistent interface.</p><span class="soon">Coming soon</span></article>
-</section>
-<footer class="foot"><span>Extensions will come to AwesomeBrowse soon.</span><a href="awesome://extensions">Manage extensions already installed</a></footer>
-</main></body></html>"""
+<header class="top"><span class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h3a2 2 0 1 1 4 0h2a3 3 0 0 1 3 3v2a2 2 0 1 1 0 4v3a3 3 0 0 1-3 3h-3a2 2 0 1 1-4 0H7a3 3 0 0 1-3-3v-3a2 2 0 1 0 0-4V7a3 3 0 0 1 3-3z"/></svg></span><span class="wordmark">AwesomeBrowse<small>Extensions Store</small></span><a class="btn" href="awesome://extensions">Manage extensions</a><button class="btn" id="store-shortcuts">Manage shortcuts</button></header>
+<section class="hero"><span class="eyebrow"><i class="dot"></i> RenovoBlue verified extensions</span><h1>Make your browser<br>more yours.</h1><p class="lead">Download verified Python extensions, then install, enable, disable, manage, or uninstall them for this profile.</p><form class="search" onsubmit="return false"><input id="search" placeholder="Search extensions" aria-label="Search extensions"><button type="button" id="searchbtn">Search</button></form></section>
+<div class="section"><div><h2>RenovoBlue extensions</h2><p>Each extension runs as native Python code in AwesomeBrowse.</p></div><span class="pill" id="count">Loading</span></div>
+<section class="grid" id="cards" aria-label="RenovoBlue extensions"></section><div class="notice" id="notice" aria-live="polite"></div>
+<footer class="foot"><span>Downloads are checked against the SHA-256 hash in the bundled manifest before Python code is installed.</span><a href="awesome://extensions">Manage all extensions</a></footer>
+</main><script>__QWC__</script><script>
+const S=__STATE__;let bridge=null;const queue=[];
+function ready(f){bridge?f():queue.push(f)}
+if(window.qt&&window.QWebChannel){new QWebChannel(qt.webChannelTransport,c=>{bridge=c.objects.bridge;bridge.nativeDownloadFinished.connect(result);queue.splice(0).forEach(f=>f())})}
+const $=s=>document.querySelector(s);
+const $$=s=>Array.from(document.querySelectorAll(s));
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function say(msg,kind=''){const n=$('#notice');n.textContent=msg;n.className='notice '+kind;}
+function result(raw){let r;try{r=JSON.parse(raw)}catch(e){say('Extension operation failed.','bad');paint();return}say(r.msg||'',r.ok?'ok':'bad');if(r.refresh)setTimeout(()=>location.reload(),280);else paint()}
+function operate(id,action){say(action==='download'?'Downloading and verifying the extension…':'');document.querySelectorAll(`[data-id="${CSS.escape(id)}"] button`).forEach(b=>b.disabled=true);
+  ready(()=>{if(action==='download')bridge.downloadNativeExtension(id);else if(action==='install')bridge.installNativeExtension(id,result);else if(action==='enable')bridge.setNativeExtensionEnabled(id,true,result);else if(action==='disable')bridge.setNativeExtensionEnabled(id,false,result);else bridge.uninstallNativeExtension(id,result)})}
+function paint(){const q=$('#search').value.trim().toLowerCase();const items=S.extensions.filter(x=>(x.name+' '+x.description).toLowerCase().includes(q));$('#count').textContent=`${items.length} of ${S.extensions.length}`;
+  if(S.private){$('#cards').innerHTML='<div class="empty">Python extensions are turned off in private windows.</div>';return}
+  if(!items.length){$('#cards').innerHTML='<div class="empty">No matching extensions. The online catalogue lists verified downloads, and locally installed Python extensions are detected here automatically.</div>';return}
+  $('#cards').innerHTML=items.map((x,i)=>`<article class="card" data-id="${esc(x.id)}" style="animation-delay:${i*25}ms"><div class="cardhead"><span class="icon">${esc((x.name[0]||'✦').toUpperCase())}</span><div><h3>${esc(x.name)}</h3><small>${esc(x.id)} · ${x.online?'Verified download':'Local Python'}</small></div></div><p>${esc(x.description)}</p><span class="state ${x.enabled?'on':''}">${x.enabled?'Enabled':x.installed?'Installed · disabled':x.downloaded?'Downloaded · not installed':x.online?'Ready to download':'Not installed'}</span><div class="actions"><button class="primary" data-a="main" ${x.enabled?'disabled':''}>${x.enabled?'Enabled':!x.downloaded?'Download':x.installed?'Enable':'Install'}</button>${x.online&&x.downloaded?'<button data-a="download">Download again</button>':''}<button data-a="disable" ${x.enabled?'':'disabled'}>Disable</button><button class="danger" data-a="uninstall" ${x.installed?'':'disabled'}>Uninstall</button><button data-a="settings" ${x.downloaded?'':'disabled'}>Settings &amp; tools</button></div></article>`).join('');
+  $$('#cards .card').forEach(c=>{const x=items.find(v=>v.id===c.dataset.id);if(!x||!x.actions||!x.actions.length)return;const tools=document.createElement('div');tools.className='card-tools';const label=document.createElement('small');label.textContent='Extension tools and settings';tools.append(label);x.actions.forEach(a=>{const b=document.createElement('button');b.textContent=a.name;b.title='Shortcut: '+(a.shortcut||'None');b.onclick=()=>ready(()=>bridge.triggerNativeExtensionAction(x.id,a.index,raw=>{let r={};try{r=JSON.parse(raw||'{}')}catch(e){}if(r.msg)say(r.msg,r.ok?'ok':'bad')}));tools.append(b)});c.append(tools)});
+  $$('#cards [data-a=main]').forEach(b=>b.onclick=()=>{const x=S.extensions.find(v=>v.id===b.closest('.card').dataset.id);operate(x.id,!x.downloaded?'download':x.installed?'enable':'install')});
+  $$('#cards [data-a=download]').forEach(b=>b.onclick=()=>operate(b.closest('.card').dataset.id,'download'));
+  $$('#cards [data-a=disable]').forEach(b=>b.onclick=()=>operate(b.closest('.card').dataset.id,'disable'));
+  $$('#cards [data-a=uninstall]').forEach(b=>b.onclick=()=>{const id=b.closest('.card').dataset.id;if(confirm('Uninstall this extension from the current profile?'))operate(id,'uninstall')});
+  $$('#cards [data-a=settings]').forEach(b=>b.onclick=()=>{const id=b.closest('.card').dataset.id;ready(()=>bridge.manageNativeExtensionActions(id,raw=>{let r={};try{r=JSON.parse(raw||'{}')}catch(e){}if(r.msg)say(r.msg,r.ok?'ok':'bad')}))})}
+$('#search').oninput=paint;$('#searchbtn').onclick=paint;$('#store-shortcuts').onclick=()=>ready(()=>bridge.manageNativeExtensionShortcuts(raw=>{let r={};try{r=JSON.parse(raw||'{}')}catch(e){}if(r.refresh)setTimeout(()=>location.reload(),180);else if(r.msg)say(r.msg,r.ok?'ok':'bad')}));
+paint();
+</script></body></html>"""
 
 
 LIB_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>__TITLE__</title>
@@ -1929,7 +2125,7 @@ class DownloadManager(QObject):
 
 
 class SchemeHandler(QWebEngineUrlSchemeHandler):
-    """Serves awesome:// pages, AwesomeSpace, and wallpapers."""
+    """Serves AwesomeBrowse internal pages, extension resources, and wallpapers."""
 
     def __init__(self, ctx: "Context"):
         super().__init__(ctx)
@@ -2000,10 +2196,13 @@ class Context(QObject):
         self.private_done: list[dict] = []
         if private:
             self.profile = QWebEngineProfile(self)
+            self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
         else:
             self.profile = QWebEngineProfile(f"ab2_{store.id}", self)
             self.profile.setPersistentStoragePath(str(store.dir / "webdata"))
             self.profile.setCachePath(str(store.dir / "cache"))
+            self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+            self.profile.setHttpCacheMaximumSize(256 * 1024 * 1024)
             policy = (QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies if store["keep_cookies"]
                       else QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
             self.profile.setPersistentCookiesPolicy(policy)
@@ -2059,12 +2258,306 @@ class Context(QObject):
             self.profile.clearHttpCache()
 
 
+def _safe_storage_password(profile_dir: Path) -> str:
+    if not shutil.which("secret-tool"):
+        return ""
+    hint = str(profile_dir).lower()
+    apps = []
+    for markers, app_name in ((('brave',), 'brave'), (('opera',), 'opera'),
+                              (('edge',), 'microsoft-edge'), (('vivaldi',), 'vivaldi'),
+                              (('google-chrome', 'chrome'), 'chrome'), (('chromium',), 'chromium')):
+        if any(marker in hint for marker in markers):
+            apps.append(app_name)
+    apps.extend(name for name in ("chrome", "chromium", "brave", "opera", "vivaldi", "microsoft-edge")
+                if name not in apps)
+    for app_name in apps:
+        queries = (
+            ["secret-tool", "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2",
+             "application", app_name],
+            ["secret-tool", "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password"],
+            ["secret-tool", "lookup", "application", app_name],
+        )
+        for command in queries:
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=4, check=False)
+                password = result.stdout.strip()
+                if result.returncode == 0 and password and len(password) <= 4096:
+                    return password
+            except (OSError, subprocess.TimeoutExpired):
+                return ""
+    return ""
+
+
+def _decrypt_chromium_cookie(value: bytes, safe_storage_password: str) -> bytes | None:
+    if value.startswith(b"v10"):
+        password = b"peanuts"
+    elif value.startswith(b"v11") and safe_storage_password:
+        password = safe_storage_password.encode("utf-8")
+    else:
+        return None
+    cipher_text = value[3:]
+    if not cipher_text or len(cipher_text) % 16:
+        return None
+    key = hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1, dklen=16)
+    iv = b" " * 16
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        clear = decryptor.update(cipher_text) + decryptor.finalize()
+    except ImportError:
+        openssl = shutil.which("openssl")
+        if not openssl:
+            return None
+        try:
+            result = subprocess.run([openssl, "enc", "-d", "-aes-128-cbc", "-K", key.hex(),
+                                     "-iv", iv.hex(), "-nopad"], input=cipher_text,
+                                    capture_output=True, timeout=2, check=False)
+            if result.returncode:
+                return None
+            clear = result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    if not clear:
+        return None
+    padding = clear[-1]
+    if padding < 1 or padding > 16 or clear[-padding:] != bytes([padding]) * padding:
+        return None
+    return clear[:-padding]
+
+
+def browser_profile_candidates(root: Path) -> list[Path]:
+    root = root.expanduser().resolve()
+    if not root.is_dir():
+        return []
+
+    def has_data(directory: Path, files: set[str]) -> bool:
+        return bool(files.intersection({"cookies.sqlite", "Cookies", "Bookmarks", "History"})
+                    or (directory / "Network" / "Cookies").is_file())
+
+    try:
+        if has_data(root, {p.name for p in root.iterdir() if p.is_file()}):
+            return [root]
+    except OSError:
+        return []
+    found, blocked = [], {"Cache", "Code Cache", "GPUCache", "Service Worker", "ShaderCache"}
+    for current, dirs, files in os.walk(root):
+        directory = Path(current)
+        try:
+            depth = len(directory.relative_to(root).parts)
+        except ValueError:
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if d not in blocked)[:40] if depth < 4 else []
+        if has_data(directory, set(files)):
+            found.append(directory)
+            if len(found) >= 100:
+                break
+    return sorted(set(found))
+
+
+def installed_browser_profiles() -> list[tuple[str, Path]]:
+    home = Path.home()
+    roots = [
+        ("Google Chrome", home / ".config/google-chrome"),
+        ("Chromium", home / ".config/chromium"),
+        ("Brave", home / ".config/BraveSoftware/Brave-Browser"),
+        ("Opera GX", home / ".config/opera-gx"),
+        ("Opera", home / ".config/opera"),
+        ("Firefox", home / ".mozilla/firefox"),
+        ("Zen", home / ".zen"),
+        ("Zen", home / ".config/zen"),
+        ("Firefox (Flatpak)", home / ".var/app/org.mozilla.firefox/.mozilla/firefox"),
+        ("Firefox (Snap)", home / "snap/firefox/common/.mozilla/firefox"),
+        ("Google Chrome (Flatpak)", home / ".var/app/com.google.Chrome/config/google-chrome"),
+        ("Chromium (Flatpak)", home / ".var/app/org.chromium.Chromium/config/chromium"),
+        ("Brave (Flatpak)", home / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"),
+    ]
+    found: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for browser_name, root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for profile in browser_profile_candidates(root):
+                path = profile.resolve()
+                if path in seen:
+                    continue
+                seen.add(path)
+                suffix = path.name if path.name in ("Default", "Profile 1", "Profile 2", "Profile 3") else ""
+                cookie_db = next((candidate for candidate in
+                                  (path / "cookies.sqlite", path / "Network" / "Cookies", path / "Cookies")
+                                  if candidate.is_file()), None)
+                cookie_status = "no cookie database"
+                if cookie_db:
+                    cookie_status = "cookie database found"
+                    try:
+                        with sqlite3.connect(cookie_db.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+                            table = "moz_cookies" if cookie_db.name == "cookies.sqlite" else "cookies"
+                            count = db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                            cookie_status = f"{count} cookies detected"
+                    except sqlite3.Error:
+                        pass
+                label = f"{browser_name} — {suffix}".rstrip(" —")
+                found.append((f"{label} ({cookie_status})", path))
+        except OSError:
+            continue
+    return found
+
+
+def _read_browser_profile(profile_dir: Path) -> tuple[list[dict], list[dict], list[QNetworkCookie], int]:
+    bookmarks, history, cookies = [], [], []
+    encrypted_skipped = 0
+    bookmark_file = profile_dir / "Bookmarks"
+    if bookmark_file.is_file():
+        try:
+            data = json.loads(bookmark_file.read_text(encoding="utf-8"))
+
+            def walk(node):
+                if isinstance(node, dict):
+                    url = node.get("url")
+                    if node.get("type") == "url" and isinstance(url, str) and url.startswith(("http://", "https://")):
+                        bookmarks.append({"title": str(node.get("name") or url)[:500], "url": url[:4000]})
+                    for value in node.values():
+                        walk(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        walk(value)
+            walk(data.get("roots", {}))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    firefox_places = profile_dir / "places.sqlite"
+    chromium_history = profile_dir / "History"
+    history_path = firefox_places if firefox_places.is_file() else chromium_history if chromium_history.is_file() else None
+    if history_path:
+        try:
+            with sqlite3.connect(history_path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+                if history_path.name == "places.sqlite":
+                    rows = db.execute("SELECT p.title,p.url FROM moz_bookmarks b JOIN moz_places p ON p.id=b.fk "
+                                      "WHERE b.type=1 AND p.url LIKE 'http%' LIMIT 10000").fetchall()
+                    bookmarks.extend({"title": title or url, "url": url[:4000]} for title, url in rows)
+                    rows = db.execute("SELECT p.title,p.url,v.visit_date FROM moz_historyvisits v "
+                                      "JOIN moz_places p ON p.id=v.place_id WHERE p.url LIKE 'http%' "
+                                      "ORDER BY v.visit_date DESC LIMIT 10000").fetchall()
+                    history.extend({"title": title or url, "url": url[:4000],
+                                    "time": float(when or 0) / 1_000_000} for title, url, when in rows)
+                else:
+                    rows = db.execute("SELECT title,url,last_visit_time FROM urls WHERE url LIKE 'http%' "
+                                      "ORDER BY last_visit_time DESC LIMIT 10000").fetchall()
+                    history.extend({"title": title or url, "url": url[:4000],
+                                    "time": float(when or 0) / 1_000_000 - 11644473600}
+                                   for title, url, when in rows)
+        except sqlite3.Error:
+            pass
+
+    firefox_cookies = profile_dir / "cookies.sqlite"
+    chromium_cookies = next((path for path in (profile_dir / "Network" / "Cookies", profile_dir / "Cookies")
+                             if path.is_file()), None)
+    if firefox_cookies.is_file():
+        try:
+            with sqlite3.connect(firefox_cookies.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+                rows = db.execute("SELECT host,name,value,path,expiry,isSecure,isHttpOnly FROM moz_cookies LIMIT 20000").fetchall()
+                for host, name, value, path, expiry, secure, http_only in rows:
+                    name, host = str(name or ""), str(host or "")
+                    value = str(value or "")
+                    if (not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                            or not host or re.search(r"[\s;/\\]", host)):
+                        continue
+                    cookie = QNetworkCookie(name.encode("ascii"), value.encode("utf-8"))
+                    cookie.setDomain(host)
+                    cookie.setPath(str(path or "/"))
+                    cookie.setSecure(bool(secure))
+                    cookie.setHttpOnly(bool(http_only))
+                    if expiry:
+                        cookie.setExpirationDate(QDateTime.fromSecsSinceEpoch(int(expiry)))
+                    cookies.append(cookie)
+        except sqlite3.Error:
+            pass
+    elif chromium_cookies:
+        password = _safe_storage_password(profile_dir)
+        try:
+            with sqlite3.connect(chromium_cookies.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(cookies)")}
+                required = {"host_key", "name", "value", "encrypted_value", "path", "expires_utc",
+                            "is_secure", "is_httponly"}
+                if not required.issubset(columns):
+                    return bookmarks, history, cookies, encrypted_skipped
+                has_expires = "has_expires" in columns
+                sql = ("SELECT host_key,name,value,encrypted_value,path,expires_utc,is_secure,is_httponly" +
+                       (",has_expires" if has_expires else "") + " FROM cookies LIMIT 20000")
+                for row in db.execute(sql):
+                    host, name, value, encrypted, path, expiry, secure, http_only = row[:8]
+                    has_expiry = bool(row[8]) if has_expires else bool(expiry)
+                    clear = bytes(encrypted or b"")
+                    if clear:
+                        decrypted = _decrypt_chromium_cookie(clear, password)
+                        if decrypted is None:
+                            encrypted_skipped += 1
+                            continue
+                        value = decrypted.decode("utf-8", "replace")
+                    name, host = str(name or ""), str(host or "")
+                    value = str(value or "")
+                    if (not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                            or not host or re.search(r"[\s;/\\]", host)):
+                        continue
+                    cookie = QNetworkCookie(name.encode("ascii"), value.encode("utf-8"))
+                    cookie.setDomain(host)
+                    cookie.setPath(str(path or "/"))
+                    cookie.setSecure(bool(secure))
+                    cookie.setHttpOnly(bool(http_only))
+                    if has_expiry and expiry:
+                        cookie.setExpirationDate(QDateTime.fromSecsSinceEpoch(int(expiry / 1_000_000 - 11644473600)))
+                    cookies.append(cookie)
+        except sqlite3.Error:
+            pass
+    return bookmarks, history, cookies, encrypted_skipped
+
+
+def parse_news_feed(payload: bytes, source: str) -> list[dict]:
+    try:
+        root = ET.fromstring(payload)
+    except (ET.ParseError, ValueError):
+        return []
+    items, seen = [], set()
+    for node in root.iter():
+        if node.tag.rsplit("}", 1)[-1].lower() not in ("item", "entry"):
+            continue
+        title, address = "", ""
+        for child in node:
+            kind = child.tag.rsplit("}", 1)[-1].lower()
+            if kind == "title" and not title:
+                title = " ".join("".join(child.itertext()).split())
+            elif kind == "link" and not address:
+                address = child.attrib.get("href", "") or (child.text or "").strip()
+        title = html_unescape(re.sub(r"<[^>]*>", " ", title)).strip()[:300]
+        link = QUrl(address)
+        if (not title or not link.isValid() or link.scheme().lower() not in ("https", "http")
+                or not link.host() or link.userName() or link.password()):
+            continue
+        normalized = link.toString()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        items.append({"source": str(source)[:60], "title": title,
+                      "url": normalized})
+        if len(items) >= 8:
+            break
+    return items
+
+
 class Bridge(QObject):
     """JavaScript <-> Python bridge. Only answers to awesome:// pages."""
+
+    newsReady = pyqtSignal(str)
+    nativeDownloadFinished = pyqtSignal(str)
 
     def __init__(self, page: "WebPage", ctx: Context):
         super().__init__(page)
         self.page, self.ctx = page, ctx
+        self._news_network = QNetworkAccessManager(self)
+        self._news_request_id = 0
+        self._extension_network = QNetworkAccessManager(self)
+        self._pending_extension_downloads: set[str] = set()
 
     def _ok(self) -> bool:
         return self.page.url().scheme() == SCHEME
@@ -2095,7 +2588,7 @@ class Bridge(QObject):
             clean = []
             for w in items:
                 url = str(w.get("url", ""))
-                if not re.match(r"^https?://", url) and not (SPACE_EDITION and url == "awesome://space"):
+                if not re.match(r"^https?://", url):
                     continue
                 clean.append({"id": str(w["id"])[:16], "name": str(w["name"])[:40], "url": url[:2000]})
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -2310,6 +2803,466 @@ class Bridge(QObject):
         rec = ext.get(ext_id) if ext else None
         if rec and rec["options"] and w:
             QTimer.singleShot(0, lambda: w.open_url(f"{SCHEME}://{ext_id}/{rec['options']}"))
+
+    @staticmethod
+    def _feed_url(raw: str) -> QUrl | None:
+        if not isinstance(raw, str) or len(raw) > 2048:
+            return None
+        url = QUrl(raw.strip())
+        host = url.host().lower().rstrip(".")
+        if (url.scheme().lower() != "https" or not host or url.userName() or url.password()
+                or host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local"))):
+            return None
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return None
+        except ValueError:
+            pass
+        return url
+
+    @pyqtSlot(str)
+    def fetchNews(self, raw_feeds: str) -> None:
+        if not self._ok() or self.page.url().host() != "newtab":
+            return
+        try:
+            feeds = json.loads(raw_feeds)
+        except (ValueError, TypeError):
+            self.newsReady.emit("[]")
+            return
+        feeds = [f for f in feeds if isinstance(f, dict) and isinstance(f.get("name"), str)
+                 and self._feed_url(f.get("url"))][:8] if isinstance(feeds, list) else []
+        self._news_request_id += 1
+        request_id = self._news_request_id
+        if not feeds:
+            self.newsReady.emit("[]")
+            return
+        remaining = len(feeds)
+        results: list[list[dict]] = [[] for _ in feeds]
+
+        def finish(index: int, source: str, reply) -> None:
+            nonlocal remaining
+            try:
+                if request_id == self._news_request_id and reply.error() == QNetworkReply.NetworkError.NoError:
+                    payload = bytes(reply.readAll())
+                    if len(payload) <= 1_000_000:
+                        results[index] = parse_news_feed(payload, source)
+            except Exception:
+                pass
+            finally:
+                reply.deleteLater()
+                remaining -= 1
+                if remaining == 0 and request_id == self._news_request_id:
+                    flattened = [item for feed_items in results for item in feed_items][:30]
+                    self.newsReady.emit(json.dumps(flattened, ensure_ascii=False))
+
+        for index, feed in enumerate(feeds):
+            request = QNetworkRequest(self._feed_url(feed["url"]))
+            request.setRawHeader(b"User-Agent", b"AwesomeBrowse/26.112.101")
+            reply = self._news_network.get(request)
+            timeout = QTimer(reply)
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(reply.abort)
+            reply.finished.connect(timeout.stop)
+            timeout.start(9000)
+            reply.downloadProgress.connect(lambda received, _total, r=reply:
+                                           r.abort() if received > 1_000_000 else None)
+            reply.finished.connect(lambda i=index, name=feed["name"], r=reply: finish(i, name, r))
+
+    @pyqtSlot(result=str)
+    def editNewsFeeds(self) -> str:
+        if not self._ok() or self.page.url().host() != "newtab" or self.ctx.private:
+            return json.dumps({"ok": False, "msg": "Homepage feeds are unavailable here."})
+        current = self.ctx.store.data.get("news_feeds", DEFAULT_NEWS_FEEDS)
+        text = "\n".join(f"{item.get('name', '')} | {item.get('url', '')}" for item in current)
+        raw, accepted = QInputDialog.getMultiLineText(
+            self._window(), "Homepage news feeds",
+            "One secure RSS or Atom feed per line: Name | https://example.com/feed.xml (up to 8)", text)
+        if not accepted:
+            return json.dumps({"ok": False, "msg": "Feed changes cancelled."})
+        feeds, seen = [], set()
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if "|" not in line:
+                return json.dumps({"ok": False, "msg": "Use one feed per line in Name | URL format."})
+            name, address = (part.strip() for part in line.split("|", 1))
+            url = self._feed_url(address)
+            if not name or not url:
+                return json.dumps({"ok": False, "msg": f"Invalid HTTPS feed: {address[:120]}"})
+            normalized = url.toString()
+            if normalized not in seen:
+                feeds.append({"name": name[:60], "url": normalized})
+                seen.add(normalized)
+            if len(feeds) > 8:
+                return json.dumps({"ok": False, "msg": "Keep no more than 8 homepage feeds."})
+        self.ctx.store.set("news_feeds", feeds)
+        return json.dumps({"ok": True, "msg": f"Saved {len(feeds)} homepage feeds.", "feeds": feeds})
+
+    @pyqtSlot(str, result=str)
+    def setBrowserProxy(self, address: str) -> str:
+        if not self._ok() or self.page.url().host() != "settings" or self.ctx.private:
+            return json.dumps({"ok": False, "msg": "Proxy settings are unavailable in this window."})
+        address = address.strip()
+        if address:
+            match = re.fullmatch(r"(?:https?|socks5)://(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})", address)
+            if not match or not 1 <= int(match.group(1)) <= 65535:
+                return json.dumps({"ok": False, "msg": "Use a proxy URL such as http://127.0.0.1:8080 or socks5://127.0.0.1:9050."})
+        self.app.state["proxy_server"] = address
+        self.app.save_state()
+        window = self._window()
+        if window:
+            window.toast("Proxy saved. Restart AwesomeBrowse to apply.")
+        return json.dumps({"ok": True, "proxy": address,
+                           "msg": "Proxy disabled. Restart AwesomeBrowse to apply." if not address
+                                  else "Proxy saved. Restart AwesomeBrowse to apply."})
+
+    @pyqtSlot(result=str)
+    def importBrowserData(self) -> str:
+        if (not self._ok() or self.page.url().host() != "settings" or self.ctx.private):
+            return json.dumps({"ok": False, "msg": "Browser data import is unavailable in this window."})
+        result = self.app.import_browser_profile_dialog(self.ctx, self._window())
+        return json.dumps(result, ensure_ascii=False)
+
+    def _native_ext(self):
+        if not self._ok() or self.page.url().host() not in ("extensionstore", "extensions"):
+            return None
+        window = self.page.window
+        return getattr(window, "native_extensions", None) if window else None
+
+    @pyqtSlot(result=str)
+    def manageNativeExtensionShortcuts(self) -> str:
+        if not self._ok() or self.page.url().host() not in ("extensionstore", "extensions") or self.ctx.private:
+            return json.dumps({"ok": False, "msg": "Extension shortcut settings are unavailable here."})
+        window = self._window()
+        host = self._native_ext()
+        if not host or not window:
+            return json.dumps({"ok": False, "msg": "No native extensions are available."})
+        rows = []
+        for extension_id, active in host.active.items():
+            entry = host.catalog.get(extension_id)
+            if not entry:
+                continue
+            api = active["api"]
+            for index, action in enumerate(api.actions):
+                rows.append((extension_id, index, entry["name"], action.text(),
+                             api.default_shortcuts[index], action.shortcut()))
+
+        if not rows:
+            return json.dumps({"ok": False, "msg": "Enable an extension first to assign its shortcuts."})
+
+        dialog = QDialog(window)
+        dialog.setWindowTitle("Extension shortcuts")
+        dialog.resize(620, min(760, 170 + len(rows) * 48))
+        layout = QVBoxLayout(dialog)
+        intro = QLabel("Click a shortcut field, then press the key combination you want. Leave a field empty to disable that shortcut.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        form = QVBoxLayout(content)
+        editors = []
+        for extension_id, index, extension_name, action_name, default, current in rows:
+            row = QHBoxLayout()
+            label = QLabel(f"{extension_name} — {action_name}")
+            label.setMinimumWidth(260)
+            label.setToolTip(f"Default: {default or 'none'}")
+            editor = QKeySequenceEdit(current, content)
+            editor.setMaximumSequenceLength(1)
+            editor.setToolTip("Click and press a shortcut, or clear it to leave this action without a shortcut.")
+            clear_button = QPushButton("Clear", content)
+            clear_button.clicked.connect(lambda _checked=False, field=editor: field.setKeySequence(QKeySequence()))
+            row.addWidget(label, 1)
+            row.addWidget(editor, 0)
+            row.addWidget(clear_button, 0)
+            form.addLayout(row)
+            editors.append((extension_id, index, default, editor))
+        form.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+
+        footer = QHBoxLayout()
+        reset = QPushButton("Restore defaults")
+        footer.addWidget(reset)
+        footer.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+
+        def reset_defaults():
+            for _extension_id, _index, default, editor in editors:
+                editor.setKeySequence(QKeySequence(default))
+        reset.clicked.connect(reset_defaults)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return json.dumps({"ok": False, "msg": "Shortcut changes cancelled."})
+
+        proposed = []
+        for extension_id, index, _default, editor in editors:
+            sequence = editor.keySequence()
+            if sequence.count() > 1:
+                return json.dumps({"ok": False, "msg": "Use one shortcut combination per action."})
+            proposed.append((extension_id, index, sequence))
+        assigned = []
+        for extension_id, index, sequence in proposed:
+            if sequence.isEmpty():
+                continue
+            duplicate = next((label for existing, label in assigned if existing == sequence), None)
+            if duplicate:
+                return json.dumps({"ok": False, "msg": f"That shortcut is assigned more than once ({duplicate} and {host.catalog[extension_id]['name']})."})
+            assigned.append((sequence, f"{host.catalog[extension_id]['name']} action {index + 1}"))
+
+        edited_actions = {
+            id(host.active[eid]["api"].actions[index])
+            for eid, index, _seq in proposed if eid in host.active and index < len(host.active[eid]["api"].actions)
+        }
+        for sequence, _label in assigned:
+            for action in window.findChildren(QAction):
+                if id(action) not in edited_actions and not action.shortcut().isEmpty() and action.shortcut() == sequence:
+                    return json.dumps({"ok": False, "msg": f"That shortcut is already used by {action.text()}."})
+            for shortcut in window.findChildren(QShortcut):
+                if not shortcut.key().isEmpty() and shortcut.key() == sequence:
+                    return json.dumps({"ok": False, "msg": "That shortcut is already used by a browser command."})
+
+        raw_overrides = self.ctx.store.data.get("native_extension_shortcuts", {})
+        overrides = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
+        applied = {}
+        for extension_id, index, sequence in proposed:
+            key = f"{extension_id}:{index}"
+            if sequence.isEmpty():
+                overrides[key] = ""
+                applied[(extension_id, index)] = ""
+            else:
+                value = sequence.toString(QKeySequence.SequenceFormat.PortableText)
+                overrides[key] = value
+                applied[(extension_id, index)] = value
+        self.ctx.store.set("native_extension_shortcuts", overrides)
+        for peer_window in self.app.windows_of(self.ctx.store):
+            peer = getattr(peer_window, "native_extensions", None)
+            if peer is None:
+                continue
+            for (extension_id, index), value in applied.items():
+                active = peer.active.get(extension_id)
+                if active:
+                    active["api"].set_action_shortcut(index, value)
+        return json.dumps({"ok": True, "msg": "Extension shortcuts saved.", "refresh": True})
+
+    @pyqtSlot(str, result=str)
+    def installNativeExtension(self, extension_id: str) -> str:
+        host = self._native_ext()
+        entry = host.catalog.get(extension_id) if host else None
+        if not entry:
+            return json.dumps({"ok": False, "msg": "This local extension is not available."})
+        ok = host.set_installed(extension_id, True) and host.set_enabled(extension_id, True)
+        if not ok:
+            host.set_installed(extension_id, False)
+        return json.dumps({"ok": ok,
+                           "msg": f"Installed and enabled {entry['name']}." if ok else f"Couldn't activate {entry['name']}.",
+                           "refresh": ok})
+
+    @pyqtSlot(str, bool, result=str)
+    def setNativeExtensionEnabled(self, extension_id: str, enabled: bool) -> str:
+        host = self._native_ext()
+        entry = host.catalog.get(extension_id) if host else None
+        if not entry:
+            return json.dumps({"ok": False, "msg": "This local extension is not available."})
+        ok = host.set_enabled(extension_id, bool(enabled))
+        msg = (f"{'Enabled' if enabled else 'Disabled'} {entry['name']}." if ok
+               else f"Couldn't enable {entry['name']}. Check the browser notification for details.")
+        return json.dumps({"ok": ok, "msg": msg, "refresh": ok})
+
+    @pyqtSlot(str, result=str)
+    def uninstallNativeExtension(self, extension_id: str) -> str:
+        host = self._native_ext()
+        entry = host.catalog.get(extension_id) if host else None
+        if not entry or not host.is_installed(extension_id):
+            return json.dumps({"ok": False, "msg": "This extension is not installed in this profile."})
+        ok = host.set_installed(extension_id, False)
+        if ok and entry["source"] == "profile":
+            try:
+                entry["path"].unlink(missing_ok=True)
+                for peer_window in self.app.windows_of(self.ctx.store):
+                    peer = getattr(peer_window, "native_extensions", None)
+                    if peer:
+                        peer.discover()
+            except OSError as exc:
+                return json.dumps({"ok": False, "msg": f"Disabled {entry['name']}, but couldn't remove its file: {exc}"})
+        if ok:
+            self.app.native_extensions_changed(self.ctx.store)
+        return json.dumps({"ok": ok, "msg": f"Uninstalled {entry['name']} from this profile.", "refresh": ok})
+
+    @pyqtSlot(str)
+    def downloadNativeExtension(self, extension_id: str) -> None:
+        if (not self._ok() or self.page.url().host() != "extensionstore" or self.ctx.private):
+            self._native_download_result(extension_id, False, "Downloads are available from the Extensions Store in a standard window.")
+            return
+        record = NATIVE_EXTENSION_MANIFEST.get(extension_id)
+        if not record:
+            self._native_download_result(extension_id, False, "This extension is not in the verified download catalog.")
+            return
+        if extension_id in self._pending_extension_downloads:
+            return
+        self._pending_extension_downloads.add(extension_id)
+        self._request_native_extension(extension_id, QUrl(record["url"]), record, stage=0)
+
+    def _native_download_result(self, extension_id: str, ok: bool, msg: str, refresh: bool = False) -> None:
+        self._pending_extension_downloads.discard(extension_id)
+        self.nativeDownloadFinished.emit(json.dumps({"id": extension_id, "ok": ok, "msg": msg,
+                                                      "refresh": refresh}, ensure_ascii=False))
+
+    @staticmethod
+    def _trusted_drive_url(url: QUrl) -> bool:
+        host = url.host().lower().rstrip(".")
+        return (url.scheme().lower() == "https" and not url.userName() and not url.password()
+                and (host in {"drive.google.com", "drive.usercontent.google.com", "drive.googleusercontent.com"}
+                     or host.endswith(".googleusercontent.com")))
+
+    def _request_native_extension(self, extension_id: str, url: QUrl, record: dict,
+                                  stage: int, redirects: int = 0) -> None:
+        if not self._trusted_drive_url(url) or redirects > 5:
+            self._native_download_result(extension_id, False, "Google Drive returned an untrusted download address.")
+            return
+        request = QNetworkRequest(url)
+        request.setRawHeader(b"User-Agent", b"AwesomeBrowse/26.112.101")
+        request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                             QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
+        reply = self._extension_network.get(request)
+        timeout = QTimer(reply)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(reply.abort)
+        reply.finished.connect(timeout.stop)
+        timeout.start(20000)
+        reply.downloadProgress.connect(lambda received, _total, r=reply:
+                                       r.abort() if received > 2_000_000 else None)
+
+        def finish():
+            target = reply.attribute(QNetworkRequest.Attribute.RedirectionTargetAttribute)
+            if target:
+                next_url = reply.url().resolved(target)
+                reply.deleteLater()
+                self._request_native_extension(extension_id, next_url, record, stage, redirects + 1)
+                return
+            staged = None
+            try:
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    raise ValueError("Download failed or timed out. Check your connection and try again.")
+                if not self._trusted_drive_url(reply.url()):
+                    raise ValueError("The final download address was not a trusted Google Drive host.")
+                payload = bytes(reply.readAll())
+                if len(payload) > 2_000_000:
+                    raise ValueError("The extension file is larger than the 2 MB limit.")
+                if stage == 0 and b"<html" in payload[:2048].lower():
+                    parser = _DriveDownloadFormParser()
+                    parser.feed(payload.decode("utf-8", errors="replace"))
+                    action = QUrl(parser.action)
+                    expected_id = dict(parse_qsl(urlsplit(record["url"]).query)).get("id", "")
+                    if (not parser.fields.get("confirm") or parser.fields.get("id") != expected_id
+                            or action.host().lower() != "drive.usercontent.google.com"
+                            or action.path() != "/download" or action.scheme() != "https"):
+                        raise ValueError("Google Drive did not provide its expected download confirmation form.")
+                    action_query = dict(parse_qsl(action.query()))
+                    action_query.update(parser.fields)
+                    action.setQuery(urlencode(action_query))
+                    reply.deleteLater()
+                    self._request_native_extension(extension_id, action, record, stage=1)
+                    return
+                if hashlib.sha256(payload).hexdigest() != record["sha256"]:
+                    raise ValueError("The downloaded file's SHA-256 hash does not match the published manifest.")
+                tree = ast.parse(payload.decode("utf-8"), filename=record["filename"])
+                module_id = None
+                has_register = False
+                for node in tree.body:
+                    if isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name) and target.id == "ID":
+                                module_id = ast.literal_eval(node.value)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register":
+                        has_register = True
+                if module_id != extension_id or not has_register:
+                    raise ValueError("The verified file does not match this extension's ID and register(api) interface.")
+                host = self._native_ext()
+                if not host:
+                    raise ValueError("The profile's native extension manager is unavailable.")
+                destination = host.directory / record["filename"]
+                staged = host.directory / ("." + extension_id + "." + secrets.token_hex(6) + ".stage")
+                staged.write_bytes(payload)
+                for peer_window in self.app.windows_of(self.ctx.store):
+                    peer = getattr(peer_window, "native_extensions", None)
+                    if peer:
+                        peer.set_enabled(extension_id, False, persist=False, notify=False)
+                os.replace(staged, destination)
+                for peer_window in self.app.windows_of(self.ctx.store):
+                    peer = getattr(peer_window, "native_extensions", None)
+                    if peer:
+                        peer.discover()
+                if not host.set_installed(extension_id, True):
+                    raise ValueError("The extension file was saved, but its profile could not mark it installed.")
+                enabled = host.set_enabled(extension_id, True)
+                msg = (f"Downloaded, installed, and enabled {record['name']}." if enabled else
+                       f"Downloaded and installed {record['name']}; open Manage extensions to enable it.")
+                self._native_download_result(extension_id, True, msg, refresh=True)
+                QTimer.singleShot(500, lambda: self.app.native_extensions_changed(self.ctx.store))
+            except (OSError, UnicodeError, SyntaxError, ValueError, TypeError) as exc:
+                try:
+                    if staged is not None:
+                        staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._native_download_result(extension_id, False, str(exc))
+            finally:
+                reply.deleteLater()
+
+        reply.finished.connect(finish)
+
+    @pyqtSlot(result=str)
+    def installNativeFile(self) -> str:
+        host = self._native_ext()
+        if not host:
+            return json.dumps({"ok": False, "msg": "Native extensions are unavailable in this window."})
+        ok, msg = host.install_python_file()
+        return json.dumps({"ok": ok, "msg": msg, "refresh": ok})
+
+    @pyqtSlot(str, result=str)
+    def manageNativeExtensionActions(self, extension_id: str) -> str:
+        if not self._ok() or self.page.url().host() not in ("extensionstore", "extensions") or self.ctx.private:
+            return json.dumps({"ok": False, "msg": "Extension settings are unavailable here."})
+        host = self._native_ext()
+        entry = host.catalog.get(extension_id) if host else None
+        if not entry:
+            return json.dumps({"ok": False, "msg": "This extension is not available in the current build."})
+        active = host.active.get(extension_id)
+        if not active:
+            return json.dumps({"ok": False, "msg": f"Enable {entry['name']} to access its settings and tools."})
+        actions = active["api"].actions
+        if not actions:
+            return json.dumps({"ok": True, "msg": f"{entry['name']} has no additional settings or tools."})
+        labels = []
+        for action in actions:
+            shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.PortableText)
+            labels.append(f"{action.text()}  [{shortcut or 'no shortcut'}]")
+        selected, accepted = QInputDialog.getItem(
+            self._window(), f"{entry['name']} settings and tools",
+            "Choose a setting or tool:", labels, 0, False)
+        if not accepted:
+            return json.dumps({"ok": False, "msg": "Settings closed."})
+        action = actions[labels.index(selected)]
+        action.trigger()
+        return json.dumps({"ok": True, "msg": f"Opened {action.text()}."})
+
+    @pyqtSlot(str, int, result=str)
+    def triggerNativeExtensionAction(self, extension_id: str, action_index: int) -> str:
+        host = self._native_ext()
+        active = host.active.get(extension_id) if host and host.is_installed(extension_id) else None
+        actions = active["api"].actions if active else []
+        if action_index < 0 or action_index >= len(actions):
+            return json.dumps({"ok": False, "msg": "That extension action is no longer available."})
+        actions[action_index].trigger()
+        return json.dumps({"ok": True, "msg": "Extension action opened."})
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -3717,7 +4670,11 @@ class WebPanels(QWidget):
         self.combo.blockSignals(True)
         cur = self.combo.currentIndex()
         self.combo.clear()
-        self.combo.addItems([p["name"] for p in panels])
+        for panel in panels:
+            self.combo.addItem(QIcon(), panel["name"])
+            view = self.views.get(panel["id"])
+            if view and not view.icon().isNull():
+                self.combo.setItemIcon(self.combo.count() - 1, view.icon())
         self.combo.setCurrentIndex(cur if 0 <= cur < len(panels) else 0)
         self.combo.blockSignals(False)
         self.select(self.combo.currentIndex())
@@ -3733,9 +4690,20 @@ class WebPanels(QWidget):
             view.setPage(WebPage(self.win.ctx, self.win, view))
             view.setZoomFactor(0.8)
             view.load(QUrl(p["url"]))
+            view.iconChanged.connect(lambda icon, pid=p["id"]: self._set_panel_icon(pid, icon))
             self.views[p["id"]] = view
             self.stack.addWidget(view)
+        else:
+            view = self.views[p["id"]]
+        if not view.icon().isNull():
+            self.combo.setItemIcon(i, view.icon())
         self.stack.setCurrentWidget(self.views[p["id"]])
+
+    def _set_panel_icon(self, panel_id: str, icon: QIcon) -> None:
+        index = next((i for i, panel in enumerate(self.win.store["web_panels"])
+                      if panel.get("id") == panel_id), -1)
+        if index >= 0 and not icon.isNull():
+            self.combo.setItemIcon(index, icon)
 
     def _current(self):
         i = self.combo.currentIndex()
@@ -3879,6 +4847,8 @@ class AICompanionPanel(QWidget):
         super().__init__()
         self.win = win
         self.loaded_provider = None
+        self.pending_prompt = ""
+        self.prompt_attempts = 0
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 12, 10, 10)
         lay.setSpacing(8)
@@ -3902,17 +4872,29 @@ class AICompanionPanel(QWidget):
             button.clicked.connect(fn)
             head.addWidget(button)
         lay.addLayout(head)
-        self.view = QWebEngineView()
-        self.view.setPage(WebPage(win.ctx, win, self.view))
-        lay.addWidget(self.view, 1)
+        page_tools = QHBoxLayout()
+        self.summarize_button = QPushButton("Summarize page")
+        self.summarize_button.setToolTip("Send the current page to your AI companion for a summary (Ctrl+Alt+A)")
+        self.summarize_button.clicked.connect(win.summarize_current_page)
+        self.read_button = QPushButton("Read aloud")
+        self.read_button.setToolTip("Read the current page aloud (Ctrl+Alt+Shift+R)")
+        self.read_button.clicked.connect(win.read_page_aloud)
+        page_tools.addWidget(self.summarize_button)
+        page_tools.addWidget(self.read_button)
+        lay.addLayout(page_tools)
+        self.view: QWebEngineView | None = None
         self.provider.currentIndexChanged.connect(self._provider_changed)
-        self.activate()
 
     def _current(self):
         return next((item for item in self.PROVIDERS if item[0] == self.provider.currentData()), self.PROVIDERS[-1])
 
     def activate(self) -> None:
         key, _label, url = self._current()
+        if self.view is None:
+            self.view = QWebEngineView()
+            self.view.setPage(WebPage(self.win.ctx, self.win, self.view))
+            self.view.loadFinished.connect(self._deliver_prompt)
+            self.layout().addWidget(self.view, 1)
         if key != self.loaded_provider:
             self.loaded_provider = key
             self.view.load(QUrl(url))
@@ -3921,13 +4903,52 @@ class AICompanionPanel(QWidget):
         key, _label, url = self._current()
         self.win.store.set("ai_provider", key)
         self.loaded_provider = key
-        self.view.load(QUrl(url))
+        if self.view is None:
+            self.activate()
+        else:
+            self.view.load(QUrl(url))
 
     def reload(self) -> None:
-        self.view.reload()
+        if self.view is None:
+            self.activate()
+        else:
+            self.view.reload()
 
     def open_tab(self) -> None:
         self.win.open_url(self._current()[2])
+
+    def prepare_prompt(self, prompt: str) -> None:
+        self.pending_prompt = prompt
+        self.prompt_attempts = 0
+        sidebar = self.win.sidebar
+        if sidebar.current != "ai" or not sidebar.is_open:
+            sidebar.show_panel("ai")
+        else:
+            self.activate()
+        QTimer.singleShot(250, self._deliver_prompt)
+
+    def _deliver_prompt(self, *_args) -> None:
+        if not self.pending_prompt:
+            return
+        prompt = json.dumps(self.pending_prompt, ensure_ascii=False)
+        script = """(function(){const text=__PROMPT__;const e=document.querySelector('#prompt-textarea,[contenteditable="true"][data-placeholder],textarea[placeholder],div[contenteditable="true"]);if(!e)return false;e.focus();if(e.isContentEditable){e.innerText=text;e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}))}else{const d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');if(d&&d.set)d.set.call(e,text);else e.value=text;e.dispatchEvent(new Event('input',{bubbles:true}))}return true})()""".replace("__PROMPT__", prompt)
+
+        def inserted(ok):
+            if ok:
+                self.pending_prompt = ""
+                self.win.toast("Summary prompt is ready in the AI companion. Review it and send.")
+                return
+            self.prompt_attempts += 1
+            if self.prompt_attempts < 12:
+                QTimer.singleShot(500, self._deliver_prompt)
+            else:
+                from PyQt6.QtWidgets import QApplication
+                QApplication.clipboard().setText(self.pending_prompt)
+                self.pending_prompt = ""
+                self.win.toast("AI editor was not ready. Summary prompt copied to the clipboard.")
+
+        if self.view is not None:
+            self.view.page().runJavaScript(script, inserted)
 
 
 class Sidebar(QWidget):
@@ -4104,7 +5125,10 @@ class Sidebar(QWidget):
 YTM_URL = "https://music.youtube.com"
 YTM_STATE_JS = r"""(function(){var q=function(s){return document.querySelector(s)};
 var t=q('ytmusic-player-bar .title'),b=q('ytmusic-player-bar .byline'),v=q('video');
-return JSON.stringify({title:t?t.textContent.trim():'',artist:b?b.textContent.split('\u2022')[0].trim():'',playing:v?!v.paused:false})})()"""
+var i=q('ytmusic-player-bar img')||q('meta[property="og:image"]');
+return JSON.stringify({title:t?t.textContent.trim():'',artist:b?b.textContent.split('\u2022')[0].trim():'',
+playing:v?!v.paused:false,cover:i?(i.src||i.content||''):'',current:v?v.currentTime:0,duration:v?v.duration:0,
+url:location.href,loop:v?!!v.loop:false})})()"""
 YTM_BUTTONS = {"play": "#play-pause-button", "next": ".next-button", "prev": ".previous-button"}
 
 
@@ -4171,6 +5195,9 @@ class MusicPanel(QWidget):
             self.state = json.loads(raw) if isinstance(raw, str) else {}
         except ValueError:
             return
+        if self.win.store.data.get("catmp_enabled") and self.view is not None:
+            loop_on = "true" if self.win.store.data.get("catmp_loop") else "false"
+            self.view.page().runJavaScript(f"(function(){{var v=document.querySelector('video');if(v)v.loop={loop_on}}})()")
         self.win.mini.update_state(self.state)
 
     def control(self, which: str) -> None:
@@ -4197,6 +5224,19 @@ class MiniPlayer(QFrame):
         self.note = QLabel()
         self.note.setFixedSize(24, 24)
         h.addWidget(self.note)
+        self.cover = QLabel()
+        self.cover.setFixedSize(38, 38)
+        self.cover.setScaledContents(True)
+        self.cover.hide()
+        h.addWidget(self.cover)
+        self.cat = QLabel("🐈")
+        self.cat.setFixedSize(44, 44)
+        self.cat.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cat.setStyleSheet("background:rgba(255,164,195,.16);border:1px solid rgba(255,164,195,.42);border-radius:16px")
+        self._cat_pixmaps = [self._make_cat_pixmap(False), self._make_cat_pixmap(True)]
+        self.cat.setPixmap(self._cat_pixmaps[0])
+        self.cat.hide()
+        h.addWidget(self.cat)
         col = QVBoxLayout()
         col.setSpacing(0)
         self.title = QLabel("Nothing playing")
@@ -4207,6 +5247,13 @@ class MiniPlayer(QFrame):
         self.artist.setObjectName("muted")
         col.addWidget(self.title)
         col.addWidget(self.artist)
+        self.progress = QProgressBar()
+        self.progress.setObjectName("catProgress")
+        self.progress.setFixedHeight(5)
+        self.progress.setRange(0, 1000)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        col.addWidget(self.progress)
         h.addLayout(col, 1)
         self._btns = []
         for icon, which in (("prev", "prev"), ("play", "play"), ("next", "next"), ("close", None)):
@@ -4220,8 +5267,50 @@ class MiniPlayer(QFrame):
                 b.clicked.connect(lambda _=False: win.app.apply_setting(win.store, "mini_player", False))
             h.addWidget(b)
             self._btns.append((b, icon, which))
+        self.like_btn = QToolButton()
+        self.like_btn.setText("♡")
+        self.like_btn.setToolTip("Like this song on this device")
+        self.like_btn.clicked.connect(self.toggle_like)
+        self.loop_btn = QToolButton()
+        self.loop_btn.setText("⟳")
+        self.loop_btn.setToolTip("Loop current song")
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.toggled.connect(self.set_loop)
+        h.addWidget(self.like_btn)
+        h.addWidget(self.loop_btn)
         self.playing = False
+        self.catmp = False
+        self._cat_frame = False
+        self._cover_url = ""
+        self._track_title = ""
+        self._track_artist = ""
+        self._cover_nam = QNetworkAccessManager(self)
+        self._cat_timer = QTimer(self)
+        self._cat_timer.setInterval(680)
+        self._cat_timer.timeout.connect(self._animate_cat)
+        self.like_btn.hide()
+        self.loop_btn.hide()
         self.hide()
+
+    @staticmethod
+    def _make_cat_pixmap(blink: bool) -> QPixmap:
+        eyes = '<path d="M20 29q3-5 6 0M39 29q3-5 6 0" fill="none" stroke="#442f38" stroke-width="2.4" stroke-linecap="round"/>' if blink else '<ellipse cx="23" cy="29" rx="2.3" ry="3.2" fill="#442f38"/><ellipse cx="42" cy="29" rx="2.3" ry="3.2" fill="#442f38"/>'
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+          <path d="M10 47c-8-2-7-13 0-15 3-1 5 1 6 4" fill="none" stroke="#e895b0" stroke-width="5" stroke-linecap="round"/>
+          <path d="M18 49c-4-7-4-13-2-19l-2-17 15 9c5-2 12-2 17 0l15-9-2 18c3 8 2 15-2 21-8 10-31 10-39-3z" fill="#f6c8d7" stroke="#b9718b" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M19 25l-2-8 9 5M44 22l9-5-1 9" fill="#f2a9c1" stroke="#b9718b" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M25 36q7 6 14 0" fill="none" stroke="#442f38" stroke-width="2.2" stroke-linecap="round"/>
+          {eyes}<path d="M29 35l3 2 3-2" fill="#b85d78"/>
+          <path d="M19 37l-9-2m9 6-9 1m37-5 9-2m-9 6 9 1" fill="none" stroke="#956177" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="20" cy="35" r="3" fill="#ef9db7" opacity=".75"/><circle cx="45" cy="35" r="3" fill="#ef9db7" opacity=".75"/>
+          <path d="M27 55q5 5 10 0" fill="none" stroke="#b9718b" stroke-width="2" stroke-linecap="round"/>
+        </svg>'''
+        pixmap = QPixmap(44, 44)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        QSvgRenderer(QByteArray(svg.encode("utf-8"))).render(painter)
+        painter.end()
+        return pixmap
 
     def refresh_icons(self) -> None:
         self.note.setPixmap(self.win.ic("music").pixmap(22, 22))
@@ -4230,17 +5319,112 @@ class MiniPlayer(QFrame):
             b.setIcon(self.win.ic(name))
 
     def update_state(self, st: dict) -> None:
+        self._track_title = str(st.get("title") or "").strip()
+        self._track_artist = str(st.get("artist") or "").strip()
         fm = QFontMetrics(self.title.font())
-        self.title.setText(fm.elidedText(st.get("title") or "Nothing playing", Qt.TextElideMode.ElideRight, 170))
-        self.artist.setText(fm.elidedText(st.get("artist") or "", Qt.TextElideMode.ElideRight, 170))
+        self.title.setText(fm.elidedText(self._track_title or "Nothing playing", Qt.TextElideMode.ElideRight, 180))
+        self.artist.setText(fm.elidedText(self._track_artist, Qt.TextElideMode.ElideRight, 180))
         was = self.playing
         self.playing = bool(st.get("playing"))
+        duration, current = st.get("duration", 0), st.get("current", 0)
+        self.progress.setValue(int(1000 * max(0.0, min(1.0, current / duration))) if duration else 0)
+        if self.catmp:
+            self.loop_btn.blockSignals(True)
+            self.loop_btn.setChecked(bool(self.win.store.data.get("catmp_loop", False)))
+            self.loop_btn.blockSignals(False)
+            self._refresh_like()
+            cover = str(st.get("cover", ""))
+            if cover != self._cover_url:
+                self._cover_url = cover
+                self.cover.clear()
+                self.cover.setVisible(False)
+                url = QUrl(cover)
+                host = url.host().lower()
+                if url.scheme() == "https" and (host == "ytimg.com" or host.endswith(".ytimg.com")
+                                                 or host == "googleusercontent.com" or host.endswith(".googleusercontent.com")):
+                    reply = self._cover_nam.get(QNetworkRequest(url))
+                    reply.downloadProgress.connect(lambda received, _total, r=reply: r.abort() if received > 2_000_000 else None)
+                    reply.finished.connect(lambda r=reply, u=cover: self._cover_done(r, u))
         if was != self.playing:
             self.refresh_icons()
 
+    def apply_catmp(self, enabled: bool) -> None:
+        self.catmp = bool(enabled)
+        self.setFixedSize(476, 68) if self.catmp else self.setFixedSize(318, 60)
+        self.progress.setStyleSheet(
+            "QProgressBar{background:rgba(185,111,139,.18);border:0;border-radius:3px;}"
+            "QProgressBar::chunk{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ef93b1,stop:1 #c47be0);border-radius:3px;}"
+            if self.catmp else "")
+        self.note.setVisible(not self.catmp)
+        self.cat.setVisible(self.catmp)
+        self.like_btn.setVisible(self.catmp)
+        self.loop_btn.setVisible(self.catmp)
+        self.progress.setVisible(self.catmp)
+        if self.catmp:
+            self._cat_timer.start()
+            self._refresh_like()
+            if self.win.sidebar.music.view is not None:
+                self.win.sidebar.music.poll_state()
+        else:
+            self._cat_timer.stop()
+            self.cover.clear()
+            self.cover.hide()
+        self.reposition()
+
+    def _animate_cat(self) -> None:
+        self._cat_frame = not self._cat_frame
+        self.cat.setPixmap(self._cat_pixmaps[int(self._cat_frame)])
+
+    def _cover_done(self, reply, requested_url: str) -> None:
+        try:
+            if (self.catmp and requested_url == self._cover_url
+                    and reply.error() == QNetworkReply.NetworkError.NoError
+                    and reply.bytesAvailable() <= 2_000_000):
+                data = bytes(reply.readAll())
+                pixmap = QPixmap()
+                if len(data) <= 2_000_000 and pixmap.loadFromData(data):
+                    self.cover.setPixmap(pixmap.scaled(38, 38, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                                        Qt.TransformationMode.SmoothTransformation))
+                    self.cover.setVisible(self.catmp)
+        finally:
+            reply.deleteLater()
+
+    def _current_track_key(self) -> str:
+        return (self._track_title + "|" + self._track_artist).lower()
+
+    def _refresh_like(self) -> None:
+        liked = self._current_track_key() in self.win.store.data.get("catmp_liked", [])
+        self.like_btn.setText("♥" if liked else "♡")
+        self.like_btn.setToolTip("Unlike this song" if liked else "Like this song on this device")
+
+    def toggle_like(self) -> None:
+        liked = list(self.win.store.data.get("catmp_liked", []))
+        key = self._current_track_key()
+        if key == "|":
+            self.win.toast("Play a song before liking it")
+            return
+        if key in liked:
+            liked.remove(key)
+            wanted = False
+        else:
+            liked.append(key)
+            wanted = True
+        self.win.store.set("catmp_liked", liked[-500:])
+        music = self.win.sidebar.music
+        if music.view is not None:
+            script = f"(function(){{var b=Array.from(document.querySelectorAll('ytmusic-player-bar button,ytmusic-player-bar tp-yt-paper-icon-button')).find(x=>/\\b(like|unlike)\\b/i.test((x.getAttribute('aria-label')||'')+' '+(x.title||'')));if(!b)return;var label=((b.getAttribute('aria-label')||'')+' '+(b.title||'')).toLowerCase();var isLiked=/unlike|liked/.test(label)||b.getAttribute('aria-pressed')==='true';if(isLiked!=={str(wanted).lower()})b.click()}})()"
+            music.view.page().runJavaScript(script)
+        self._refresh_like()
+
+    def set_loop(self, enabled: bool) -> None:
+        self.win.store.set("catmp_loop", bool(enabled))
+        music = self.win.sidebar.music
+        if music.view is not None:
+            music.view.page().runJavaScript(f"(function(){{var v=document.querySelector('video');if(v)v.loop={str(bool(enabled)).lower()}}})()")
+
     def refresh_visibility(self) -> None:
         w = self.win
-        on = (bool(w.store["mini_player"]) and w.sidebar.music.view is not None and w.edition() != "legacy"
+        on = (bool(w.store["mini_player"]) and w.sidebar.music.view is not None and not is_legacy_edition(w.edition())
               and not (w._focus_mode or w._fs))
         self.setVisible(on)
         if on:
@@ -5704,6 +6888,271 @@ class SidebarRevealButton(QToolButton):
 #  Main window
 # ═════════════════════════════════════════════════════════════════════════════
 
+class NativeExtensionAPI:
+    """Small native Python extension surface for the locally installed bundle."""
+
+    def __init__(self, host: "NativeExtensionHost", extension_id: str):
+        self.host, self.window = host, host.window
+        self.app, self.ctx, self.store = self.window.app, self.window.ctx, self.window.store
+        self.app_source = sys.modules.get(__name__)
+        self.extension_id = extension_id
+        self.actions: list[QAction] = []
+        self.default_shortcuts: list[str] = []
+
+    def add_action(self, label: str, callback, shortcut: str = "") -> QAction:
+        action = QAction(label, self.window)
+
+        def run(_checked=False):
+            try:
+                callback()
+            except Exception as exc:
+                self.window.toast(f"Extension error: {exc}")
+
+        action.triggered.connect(run)
+        index = len(self.actions)
+        self.default_shortcuts.append(shortcut)
+        overrides = self.store.data.get("native_extension_shortcuts", {})
+        shortcut = overrides.get(f"{self.extension_id}:{index}", shortcut) if isinstance(overrides, dict) else shortcut
+        action.setShortcut(QKeySequence(shortcut))
+        action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.window.addAction(action)
+        self.actions.append(action)
+        return action
+
+    def set_action_shortcut(self, index: int, shortcut: str) -> None:
+        if 0 <= index < len(self.actions):
+            action = self.actions[index]
+            action.setShortcut(QKeySequence(shortcut))
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            self.window.addAction(action)
+
+    def enable_all(self) -> None:
+        self.host.enable_all()
+
+    def disable_optional(self) -> None:
+        self.host.disable_optional()
+
+
+class NativeExtensionHost:
+    """Loads Python modules installed for this profile or shipped beside the app."""
+
+    def __init__(self, window: "MainWindow"):
+        self.window = window
+        self.store = window.store
+        self.directory = self.store.dir / "extensions"
+        self.package_directory = Path(__file__).resolve().parent / "extensions"
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.package_directory.mkdir(parents=True, exist_ok=True)
+        self.directories = (self.directory, self.package_directory)
+        self.catalog: dict[str, dict] = {}
+        self.active: dict[str, dict] = {}
+        self.discover()
+        installed = self.store.data.get("native_extensions_installed", {})
+        installed_changed = not isinstance(installed, dict)
+        if not isinstance(installed, dict):
+            installed = {}
+        for extension_id, entry in self.catalog.items():
+            if extension_id not in installed:
+                installed[extension_id] = entry["source"] == "package"
+                installed_changed = True
+        if installed_changed:
+            self.store.set("native_extensions_installed", installed)
+        prefs = self.store.data.get("native_extensions", {})
+        if not isinstance(prefs, dict):
+            prefs = {}
+        for extension_id, entry in list(self.catalog.items()):
+            if self.is_installed(extension_id) and bool(prefs.get(extension_id, entry["default_enabled"])):
+                self.set_enabled(extension_id, True, persist=False, notify=False)
+
+    def discover(self) -> None:
+        catalog = {}
+        for source, directory in (("profile", self.directory), ("package", self.package_directory)):
+            for path in sorted(directory.glob("*.py")):
+                if path.is_symlink() or path.name.startswith("_"):
+                    continue
+                try:
+                    root = directory.resolve()
+                    resolved = path.resolve(strict=True)
+                    if root not in resolved.parents or resolved.stat().st_size > 2_000_000:
+                        continue
+                    tree = ast.parse(resolved.read_text(encoding="utf-8"), filename=str(resolved))
+                    fields = {}
+                    for node in tree.body:
+                        if isinstance(node, ast.Assign):
+                            for target in node.targets:
+                                if isinstance(target, ast.Name) and target.id in {"ID", "NAME", "DESCRIPTION", "DEFAULT_ENABLED"}:
+                                    fields[target.id] = ast.literal_eval(node.value)
+                    extension_id = fields.get("ID")
+                    if (not isinstance(extension_id, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,48}", extension_id)
+                            or extension_id in catalog):
+                        continue
+                    name, description = fields.get("NAME"), fields.get("DESCRIPTION", "")
+                    if not isinstance(name, str) or not name.strip() or not isinstance(description, str):
+                        continue
+                    catalog[extension_id] = {"id": extension_id, "name": name[:80],
+                                             "description": description[:500], "path": resolved,
+                                             "source": source,
+                                             "default_enabled": bool(fields.get("DEFAULT_ENABLED", False))}
+                except (OSError, SyntaxError, ValueError, TypeError):
+                    continue
+        self.catalog = catalog
+
+    def enabled(self, extension_id: str) -> bool:
+        return extension_id in self.active
+
+    def is_installed(self, extension_id: str) -> bool:
+        return extension_id in self.catalog and bool(
+            self.store.data.get("native_extensions_installed", {}).get(
+                extension_id, self.catalog[extension_id]["source"] == "package"))
+
+    def set_installed(self, extension_id: str, installed: bool) -> bool:
+        if extension_id not in self.catalog:
+            return False
+        installed = bool(installed)
+        if not installed:
+            self.set_enabled(extension_id, False, persist=False, notify=False)
+            for window in self.window.app.windows_of(self.store):
+                peer = getattr(window, "native_extensions", None)
+                if peer is not None and peer is not self:
+                    peer.set_enabled(extension_id, False, persist=False, notify=False)
+        state = dict(self.store.data.get("native_extensions_installed", {}))
+        state[extension_id] = installed
+        self.store.set("native_extensions_installed", state)
+        if not installed:
+            prefs = dict(self.store.data.get("native_extensions", {}))
+            prefs[extension_id] = False
+            self.store.set("native_extensions", prefs)
+        return True
+
+    def set_enabled(self, extension_id: str, on: bool, persist: bool = True, notify: bool = True) -> bool:
+        entry = self.catalog.get(extension_id)
+        if not entry:
+            return False
+        if on and not self.is_installed(extension_id):
+            if notify:
+                self.window.toast(f"Install {entry['name']} before enabling it")
+            return False
+        if on and extension_id not in self.active:
+            api = None
+            cleanup = None
+            try:
+                module_name = "_ab_native_" + extension_id
+                spec = importlib.util.spec_from_file_location(module_name, entry["path"])
+                if not spec or not spec.loader:
+                    raise ImportError("Module loader unavailable")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                if getattr(module, "ID", None) != extension_id or not callable(getattr(module, "register", None)):
+                    raise ValueError("Extension must export its ID and a register(api) function.")
+                api = NativeExtensionAPI(self, extension_id)
+                cleanup = module.register(api)
+                self.active[extension_id] = {"module": module, "api": api,
+                                             "cleanup": cleanup if callable(cleanup) else None}
+            except Exception as exc:
+                if callable(cleanup):
+                    try:
+                        cleanup()
+                    except Exception:
+                        pass
+                if api is not None:
+                    for action in api.actions:
+                        self.window.removeAction(action)
+                        action.deleteLater()
+                self.window.toast(f"Couldn't enable {entry['name']}: {exc}")
+                return False
+        elif not on and extension_id in self.active:
+            active = self.active.pop(extension_id)
+            for action in active["api"].actions:
+                self.window.removeAction(action)
+                action.deleteLater()
+            if active["cleanup"]:
+                try:
+                    active["cleanup"]()
+                except Exception:
+                    pass
+        if persist:
+            prefs = dict(self.store.data.get("native_extensions", {}))
+            prefs[extension_id] = bool(on)
+            self.store.set("native_extensions", prefs)
+            for window in self.window.app.windows_of(self.store):
+                peer = getattr(window, "native_extensions", None)
+                if peer is not None and peer is not self:
+                    peer.set_enabled(extension_id, on, persist=False, notify=False)
+        if notify:
+            self.window.toast(("Enabled " if on else "Disabled ") + entry["name"])
+        return True
+
+    def enable_all(self) -> None:
+        failed = []
+        for extension_id in list(self.catalog):
+            if extension_id != "renovoblue_bundle" and self.is_installed(extension_id):
+                if not self.set_enabled(extension_id, True, notify=False):
+                    failed.append(self.catalog[extension_id]["name"])
+        self.window.toast("Enabled all local RenovoBlue extensions" if not failed else
+                          "Some extensions could not be enabled: " + ", ".join(failed))
+
+    def disable_optional(self) -> None:
+        for extension_id in list(self.active):
+            if extension_id != "renovoblue_bundle":
+                self.set_enabled(extension_id, False, notify=False)
+        self.window.toast("Disabled optional RenovoBlue extensions")
+
+    def install_python_file(self) -> tuple[bool, str]:
+        source, _ = QFileDialog.getOpenFileName(self.window, "Install a Python extension", str(Path.home()),
+                                                "Python extensions (*.py)")
+        if not source:
+            return False, "Installation cancelled."
+        path = Path(source)
+        try:
+            if path.suffix.lower() != ".py" or path.is_symlink() or path.stat().st_size > 2_000_000:
+                raise ValueError("Choose a regular Python file smaller than 2 MB.")
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)
+            fields = {}
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id in {"ID", "NAME", "DESCRIPTION"}:
+                            fields[target.id] = ast.literal_eval(node.value)
+            extension_id, name = fields.get("ID"), fields.get("NAME")
+            if not isinstance(extension_id, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,48}", extension_id):
+                raise ValueError("The file needs a valid ID declaration.")
+            has_register = any(isinstance(node, ast.FunctionDef) and node.name == "register" for node in ast.walk(tree))
+            if not isinstance(name, str) or not name.strip() or not has_register:
+                raise ValueError("The file needs a NAME and a register(api) function.")
+            destination = self.directory / (extension_id + ".py")
+            if destination.exists():
+                raise ValueError("An extension with that ID is already installed.")
+        except (OSError, SyntaxError, ValueError, TypeError) as exc:
+            QMessageBox.warning(self.window, "Can't install extension", str(exc))
+            return False, str(exc)
+        box = QMessageBox(QMessageBox.Icon.Warning, "Trust this Python extension?",
+                          f"{name} is native Python code. It can read browser profile data, cookies and files, "
+                          "access the network, and control AwesomeBrowse. Only install a file from a source you trust.",
+                          QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, self.window)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Yes).setText("Install trusted code")
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return False, "Installation cancelled."
+        try:
+            staged = self.directory / ("." + extension_id + ".stage")
+            shutil.copyfile(path, staged)
+            os.replace(staged, destination)
+            self.discover()
+            if not self.set_installed(extension_id, True) or not self.set_enabled(extension_id, True):
+                destination.unlink(missing_ok=True)
+                self.discover()
+                return False, f"Couldn't activate {name}."
+            self.window.app.native_extensions_changed(self.store, f"Installed {name}.")
+            return True, f"Installed and enabled {name}."
+        except OSError as exc:
+            try:
+                (self.directory / ("." + extension_id + ".stage")).unlink(missing_ok=True)
+            except OSError:
+                pass
+            QMessageBox.warning(self.window, "Install failed", str(exc))
+            return False, str(exc)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, app: "BrowserApp", store: ProfileStore, ctx: Context, private: bool = False):
         super().__init__()
@@ -5712,6 +7161,7 @@ class MainWindow(QMainWindow):
         self._icon_cache: dict = {}
         self._icon_buttons: list = []
         self._printer = None
+        self._speech_process = None
         self._print_view = None
         self._print_loop = None
         self._print_result = None
@@ -5741,6 +7191,7 @@ class MainWindow(QMainWindow):
         ctx.downloads.finishedItem.connect(self._download_done)
         ctx.downloads.changed.connect(self._downloads_changed)
         app.governor.updated.connect(self.sidebar.perf.on_update)
+        self.native_extensions = None if private else NativeExtensionHost(self)
         self.apply_theme()
         self.refresh_bookmarks_bar()
         self.refresh_extension_button()
@@ -5758,12 +7209,14 @@ class MainWindow(QMainWindow):
         self.wallpaper_layer = WallpaperLayer(self.store, root)
         self.wallpaper_layer.setGeometry(root.rect())
         lay = QVBoxLayout(root)
+        self.root_layout = lay
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
         self.chrome = QWidget()
         self.chrome.setObjectName("chrome")
         cl = QVBoxLayout(self.chrome)
+        self.chrome_layout = cl
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
 
@@ -5864,8 +7317,10 @@ class MainWindow(QMainWindow):
 
         # sidebar + web content
         body = QWidget()
+        self.body = body
         body.setObjectName("browserBody")
         bl = QHBoxLayout(body)
+        self.body_layout = bl
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(0)
         self.viewhost = QWidget()
@@ -6039,6 +7494,8 @@ class MainWindow(QMainWindow):
         sc("Ctrl+B", self.sidebar.toggle)
         sc("Ctrl+Shift+G", self.group_current)
         sc("Ctrl+Alt+R", self.reader_mode)
+        sc("Ctrl+Alt+A", self.summarize_current_page)
+        sc("Ctrl+Alt+Shift+R", self.read_page_aloud)
         sc("Ctrl+Shift+F", self.toggle_zen)
         sc("Ctrl+Shift+Z", self.toggle_zen)
         sc("Ctrl+Shift+S", self.screenshot)
@@ -6059,7 +7516,7 @@ class MainWindow(QMainWindow):
 
     def apply_edition(self) -> None:
         ed = self.edition()
-        stable, legacy = ed == "stable", ed == "legacy"
+        stable, legacy = ed == "stable", is_legacy_edition(ed)
         self.tabbar.pill = stable
         self.tabbar.h = 40 if stable else 36
         self.strip.setFixedHeight(46 if stable else 40)
@@ -6092,6 +7549,11 @@ class MainWindow(QMainWindow):
             if v and v.url().scheme() == SCHEME:
                 self.tabbar.setTabIcon(i, self.app.logo_icon)
         self.sidebar.refresh_icons()
+        sidebar_color = str(self.store.data.get("sidebar_hard_color", ""))
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", sidebar_color):
+            self.sidebar.setStyleSheet(f"QWidget#sidebar, QWidget#sidepanel, QWidget#rail {{ background-color: {sidebar_color}; }}")
+        else:
+            self.sidebar.setStyleSheet("")
         if self._palette is not None:
             self._palette.deleteLater()
             self._palette = None
@@ -6104,7 +7566,7 @@ class MainWindow(QMainWindow):
         return resolve_theme(self.store)
 
     def anim_on(self) -> bool:
-        return bool(self.store["animations"]) and self.store["edition"] != "legacy"
+        return bool(self.store["animations"]) and not is_legacy_edition(self.store["edition"])
 
     def refresh_profile_button(self) -> None:
         img = str(self.store.dir / self.store["avatar_image"]) if self.store["avatar_image"] else None
@@ -6132,7 +7594,7 @@ class MainWindow(QMainWindow):
         elif key == "smooth_scroll":
             self.ctx.apply_scroll()
         elif key == "keep_cookies":
-            self.toast("Restart AwesomeBrowse 2 to apply the cookie change")
+            self.toast("Restart AwesomeBrowse to apply the cookie change")
         elif key in ("wallpaper", "wallpaper_dim", "wallpaper_blur"):
             self.wallpaper_layer.set_wallpaper()
         elif key == "sidebar_always_visible":
@@ -6750,6 +8212,10 @@ class MainWindow(QMainWindow):
         add_action(m, "Save page as\u2026", self.save_page, "Ctrl+S")
         tools = style_popup(m.addMenu("More tools"))
         add_action(tools, "Reader mode", self.reader_mode, "Ctrl+Alt+R")
+        add_action(tools, "Summarize page with AI", self.summarize_current_page, "Ctrl+Alt+A")
+        add_action(tools, "Read page aloud", self.read_page_aloud, "Ctrl+Alt+Shift+R")
+        add_action(tools, "Stop reading aloud", self.stop_reading_aloud,
+                   enabled=bool(self._speech_process and self._speech_process.poll() is None))
         add_action(tools, "Zen mode", self.toggle_zen, "Ctrl+Shift+Z")
         add_action(tools, "Take screenshot", self.screenshot, "Ctrl+Shift+S")
         add_action(tools, "Copy link without tracking", self.copy_clean_url)
@@ -7407,6 +8873,8 @@ class MainWindow(QMainWindow):
             cmd("AI companion", "Choose Claude, Gemini or ChatGPT", lambda: self.open_sidebar_panel("ai"), "assistant chat"),
             cmd("Workspace panel", "Sidebar. Groups and saved workspaces", lambda: self.open_sidebar_panel("work")),
             cmd("Reader mode", "Ctrl+Alt+R", self.reader_mode, "clean article"),
+            cmd("Summarize page with AI", "Ctrl+Alt+A. Prepare a summary request in your AI companion", self.summarize_current_page, "reader summary"),
+            cmd("Read page aloud", "Ctrl+Alt+Shift+R", self.read_page_aloud, "speak listen accessibility"),
             cmd("Zen mode", "Ctrl+Shift+Z. Keep tabs and a full-width search bar", self.toggle_zen, "focus distraction free"),
             cmd("Take screenshot", "Ctrl+Shift+S. Saved and copied", self.screenshot),
             cmd("Copy link without tracking", "Strips utm_ and click IDs", self.copy_clean_url),
@@ -7416,7 +8884,7 @@ class MainWindow(QMainWindow):
             cmd("Bookmarks", "Ctrl+Shift+O", lambda: self.open_internal("bookmarks")),
             cmd("Settings", "Ctrl+,", lambda: self.open_internal("settings")),
             cmd("Extensions", "Install and manage", lambda: self.open_internal("extensions"), "chrome addon"),
-            cmd("Awesome Extensions Store", "Browse the upcoming extension catalogue", lambda: self.open_internal("extensionstore"), "addons store"),
+            cmd("Awesome Extensions Store", "Install and manage RenovoBlue native Python extensions", lambda: self.open_internal("extensionstore"), "addons store"),
             cmd("Clear browsing data", "Ctrl+Shift+Del", lambda: self.open_internal("settings/privacy"), "cookies cache"),
             cmd("Developer tools", "F12", lambda: self.open_devtools(self.current_view()), "inspect"),
             cmd("View page source", "Ctrl+U", self.view_source), cmd("Find in page", "Ctrl+F", self.open_find),
@@ -7473,6 +8941,65 @@ class MainWindow(QMainWindow):
               .replace("__ACC__", t["accent"]))
         v.page().runJavaScript(js)
 
+    def summarize_current_page(self) -> None:
+        view = self.current_view()
+        if view is None or view.url().scheme() not in ("http", "https"):
+            self.toast("Page summaries work on web pages")
+            return
+        script = """JSON.stringify((function(){const root=document.querySelector('article')||document.querySelector('main')||document.body;const copy=root.cloneNode(true);copy.querySelectorAll('script,style,nav,header,footer,form,button,[aria-hidden="true"]').forEach(x=>x.remove());return {title:document.title,url:location.href,text:(copy.innerText||'').replace(/\\s+/g,' ').trim().slice(0,14000)}})())"""
+
+        def collected(raw):
+            try:
+                page = json.loads(raw or "{}")
+                text = str(page.get("text", "")).strip()
+                if not text:
+                    raise ValueError("empty page")
+                prompt = ("Summarize this web page. Give the main points, important facts, and useful takeaways. "
+                          "Keep the summary grounded in the page and mention uncertainty.\n\n"
+                          f"Title: {str(page.get('title', ''))[:300]}\nURL: {str(page.get('url', ''))[:2000]}\n\n{text}")
+                self.sidebar.ai.prepare_prompt(prompt)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                self.toast("Could not collect readable page text")
+
+        view.page().runJavaScript(script, collected)
+
+    def read_page_aloud(self) -> None:
+        if self._speech_process is not None and self._speech_process.poll() is None:
+            self.stop_reading_aloud()
+            return
+        engine = shutil.which("espeak-ng") or shutil.which("espeak")
+        if not engine:
+            QMessageBox.information(self, "Read page aloud",
+                                    "Install espeak-ng or espeak to use page reading on this device.")
+            return
+        view = self.current_view()
+        if view is None or view.url().scheme() not in ("http", "https"):
+            self.toast("Page reading works on web pages")
+            return
+
+        def speak(raw):
+            text = " ".join(str(raw or "").split())[:10000]
+            if not text:
+                self.toast("No readable page text is available")
+                return
+            try:
+                self._speech_process = subprocess.Popen([engine, "Page text. " + text],
+                                                        stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL,
+                                                        start_new_session=True)
+                self.toast("Reading page aloud. Use the same shortcut to stop.")
+            except OSError as exc:
+                self._speech_process = None
+                self.toast(f"Speech could not start: {exc}")
+
+        view.page().runJavaScript("(document.querySelector('article')||document.querySelector('main')||document.body).innerText.slice(0,10000)", speak)
+
+    def stop_reading_aloud(self) -> None:
+        process, self._speech_process = self._speech_process, None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            self.toast("Stopped reading aloud")
+
     def screenshot(self) -> None:
         v = self._current
         if v is None:
@@ -7490,31 +9017,75 @@ class MainWindow(QMainWindow):
 
     # ── extensions ──────────────────────────────────────────────────────────
     def refresh_extension_button(self) -> None:
-        self.ext_btn.setVisible(self.ctx.extensions is not None and self.edition() != "legacy"
+        self.ext_btn.setVisible(self.ctx.extensions is not None and not is_legacy_edition(self.edition())
                                 and not self._focus_mode and not self._fs)
 
     def show_extensions_menu(self) -> None:
-        m = self.make_menu()
+        menu = self.make_menu()
         ext = self.ctx.extensions
         if ext is None:
-            add_action(m, "Extensions are off in private windows", enabled=False)
+            add_action(menu, "Extensions are off in private windows", enabled=False)
         else:
-            recs = ext.records()
-            if not recs:
-                add_action(m, "No extensions installed yet", enabled=False)
-            for r in recs:
-                sub = style_popup(m.addMenu(r["name"] + ("" if r["enabled"] else " (off)")))
-                if r["popup"] and r["enabled"]:
-                    add_action(sub, "Open popup", lambda r=r: self.open_ext_popup(r))
-                if r["options"]:
-                    add_action(sub, "Options", lambda r=r: self.open_url(f"{SCHEME}://{r['id']}/{r['options']}"))
-                add_action(sub, "Turn off" if r["enabled"] else "Turn on",
-                           lambda r=r: (ext.set_enabled(r["id"], not r["enabled"]), self.toast("Reload open tabs to apply the change")))
-                add_action(sub, "Remove", lambda r=r: self._remove_ext(r))
-            m.addSeparator()
-            add_action(m, "Awesome Extensions Store", lambda: self.open_internal("extensionstore"))
-            add_action(m, "Manage extensions", lambda: self.open_internal("extensions"))
-        m.exec(self.ext_btn.mapToGlobal(QPoint(0, self.ext_btn.height() + 2)))
+            records = ext.records()
+            if not records:
+                add_action(menu, "No Chrome extensions installed", enabled=False)
+            for record in records:
+                submenu = style_popup(menu.addMenu(record["name"] + ("" if record["enabled"] else " (off)")))
+                if record["popup"] and record["enabled"]:
+                    add_action(submenu, "Open popup", lambda record=record: self.open_ext_popup(record))
+                if record["options"]:
+                    add_action(submenu, "Options",
+                               lambda record=record: self.open_url(f"{SCHEME}://{record['id']}/{record['options']}"))
+                add_action(submenu, "Turn off" if record["enabled"] else "Turn on",
+                           lambda record=record: (ext.set_enabled(record["id"], not record["enabled"]),
+                                                  self.toast("Reload open tabs to apply the change")))
+                add_action(submenu, "Remove", lambda record=record: self._remove_ext(record))
+
+        native = self.native_extensions
+        if native is not None:
+            if ext is not None:
+                menu.addSeparator()
+            menu.addSection("AwesomeBrowse native extensions")
+            if not native.catalog:
+                add_action(menu, "No native extensions available", enabled=False)
+            for extension_id, entry in native.catalog.items():
+                installed = native.is_installed(extension_id)
+                active = native.active.get(extension_id)
+                submenu = style_popup(menu.addMenu(
+                    entry["name"] + ("" if active else " (off)") + ("" if installed else " (not installed)")))
+                if active:
+                    for action in active["api"].actions:
+                        add_action(submenu, action.text(), lambda action=action: action.trigger())
+                    if active["api"].actions:
+                        submenu.addSeparator()
+                else:
+                    add_action(submenu, "Enable this extension to see its tools", enabled=False)
+
+                def toggle_native(eid=extension_id, is_on=bool(active)):
+                    if not native.is_installed(eid) and not is_on:
+                        native.set_installed(eid, True)
+                    ok = native.set_enabled(eid, not is_on)
+                    if not ok and not is_on:
+                        native.set_installed(eid, False)
+                    else:
+                        self.app.native_extensions_changed(
+                            self.store, ("Enabled " if not is_on else "Disabled ") + native.catalog[eid]["name"])
+
+                add_action(submenu, "Disable" if active else "Enable", lambda eid=extension_id, on=bool(active): toggle_native(eid, on))
+                if installed:
+                    def uninstall_native(eid=extension_id):
+                        if QMessageBox.question(self, "Uninstall extension",
+                                                f"Uninstall {native.catalog[eid]['name']} from this profile?") != QMessageBox.StandardButton.Yes:
+                            return
+                        native.set_installed(eid, False)
+                        self.app.native_extensions_changed(self.store, f"Uninstalled {native.catalog[eid]['name']}")
+                    add_action(submenu, "Uninstall", uninstall_native)
+
+            menu.addSeparator()
+            add_action(menu, "Open Extensions Store", lambda: self.open_internal("extensionstore"))
+            add_action(menu, "Manage extensions", lambda: self.open_internal("extensions"))
+            add_action(menu, "Install native Python extension…", native.install_python_file)
+        menu.exec(self.ext_btn.mapToGlobal(QPoint(0, self.ext_btn.height() + 2)))
 
     def _remove_ext(self, rec: dict) -> None:
         if QMessageBox.question(self, "Remove extension", f"Remove {rec['name']}?") == QMessageBox.StandardButton.Yes:
@@ -7761,7 +9332,7 @@ class MainWindow(QMainWindow):
         hidden = self._fs
         self.setProperty("zenMode", zen)
         self.chrome.setVisible(not hidden)
-        self.sidebar.setVisible(not hidden and not zen and self.edition() != "legacy")
+        self.sidebar.setVisible(not hidden and not zen and not is_legacy_edition(self.edition()))
         self.strip.setProperty("zen", zen)
         self.toolbar.setProperty("zen", zen)
         self.tabbar.setProperty("zen", zen)
@@ -7811,7 +9382,7 @@ class MainWindow(QMainWindow):
     def update_sidebar_reveal(self) -> None:
         if not hasattr(self, "sidebar_reveal") or not hasattr(self, "sidebar_hover_zone"):
             return
-        enabled = (not self._fs and not self._focus_mode and self.edition() != "legacy"
+        enabled = (not self._fs and not self._focus_mode and not is_legacy_edition(self.edition())
                    and not self.sidebar.is_open and not self.store["sidebar_always_visible"])
         zone_h = min(136, max(40, self.viewhost.height() - 24))
         self.sidebar_hover_zone.setGeometry(0, 14, 12, zone_h)
@@ -7831,7 +9402,7 @@ class MainWindow(QMainWindow):
         if on:
             self.sidebar_hide_timer.stop()
             if (self._fs or self._focus_mode or self.sidebar.is_open
-                    or self.edition() == "legacy" or self.store["sidebar_always_visible"]):
+                    or is_legacy_edition(self.edition()) or self.store["sidebar_always_visible"]):
                 return
             self.sidebar_reveal_animation.stop()
             y = 16
@@ -7938,6 +9509,8 @@ class MainWindow(QMainWindow):
             self._bm_timer.timeout.connect(self.refresh_bookmarks_bar)
         self._bm_timer.start(120)
         self.mini.reposition()
+        if hasattr(self, "focus_timer_reposition"):
+            self.focus_timer_reposition()
         if hasattr(self, "download_popup"):
             self.download_popup.reposition()
         if hasattr(self, "_site_notifications"):
@@ -7949,6 +9522,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e) -> None:
         self._closing = True
+        self.stop_reading_aloud()
         for notification in list(self._site_notifications):
             notification.dismiss()
         if not self.private and len([w for w in self.app.windows_of(self.store) if not w.private]) == 1:
@@ -8238,8 +9812,8 @@ class SetupWizard(QDialog):
 
         # 0 intro
         w, l = self._page()
-        l.addWidget(self._h1("AwesomeBrowse has a new look!"), 0, Qt.AlignmentFlag.AlignHCenter)
-        l.addWidget(self._lead("Floating tabs, rounded everything, bright icons and a smarter address bar. Let's get you set up."),
+        l.addWidget(self._h1("Welcome to RenovoBlue!"), 0, Qt.AlignmentFlag.AlignHCenter)
+        l.addWidget(self._lead("A faster, keyboard-friendly browser with built-in privacy controls, illustrated themes, tab workspaces and a local Python extension system."),
                     0, Qt.AlignmentFlag.AlignHCenter)
         l.addSpacing(10)
         self.intro_preview = LookPreview(self.theme, sparkles=True, height=330)
@@ -8372,15 +9946,13 @@ class SetupWizard(QDialog):
 
         # 4 version
         w, l = self._page()
-        l.addWidget(self._h1("Choose your interface style"))
-        l.addWidget(self._lead("Choose how the browser looks. You can switch styles any time in Settings."))
+        l.addWidget(self._h1("Choose your Renovo version"))
+        l.addWidget(self._lead("Choose the current RenovoBlue stable beta preview or keep the RenovoLegacy interface. You can switch in Settings later."))
         l.addSpacing(10)
         self.version_group = QButtonGroup(self)
         for key, title, desc, tag in (
-                ("stable", "2.1.21-Renovo Hotfix", "The first Renovo hotfix: customizable sidebar, AI companion, live download progress, print preview, "
-                 "floating tabs, YouTube Music, and live wallpapers.", "Recommended"),
-                ("nightly", "Classic 2.1", "The earlier AwesomeBrowse 2 look with tab groups, extensions and the memory limiter.", ""),
-                ("legacy", "2.0.0 Legacy", "The classic interface, without the sidebar or animations.", "")):
+                ("stable", "26.112.101-stablebeta-preview-v1", "The RenovoBlue stable beta preview with polished tabs, illustrated themes, page tools, keyboard shortcuts and verified downloadable Python extensions.", "Recommended"),
+                ("renovo_legacy", "2.1.21-RenovoLegacy", "The familiar Renovo 2.1.21 browser look, kept available for profiles that prefer the previous interface.", "")):
             card = VersionCard(title, desc, tag)
             card.setChecked(key == "stable")
             card.clicked.connect(lambda _=False, k=key: setattr(self, "edition", k))
@@ -8556,7 +10128,7 @@ class BrowserApp(QObject):
         self.qapp, self.root = qapp, root
         (root / "profiles").mkdir(parents=True, exist_ok=True)
         self.state_path = root / "state.json"
-        self.state = {"last": None, "trash": [], "ram": {}, "dirty": False}
+        self.state = {"last": None, "trash": [], "ram": {}, "dirty": False, "proxy_server": ""}
         try:
             self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -8601,6 +10173,98 @@ class BrowserApp(QObject):
                 if v.url().scheme() == SCHEME and v.url().host() == "extensions":
                     v.reload()
             w.refresh_extension_button()
+
+    def native_extensions_changed(self, store: ProfileStore, msg: str = "") -> None:
+        for w in self.windows_of(store):
+            if msg:
+                w.toast(msg)
+            for view in w.tab_views():
+                if view.url().scheme() == SCHEME and view.url().host() in ("extensions", "extensionstore"):
+                    view.reload()
+
+    def import_browser_profile_directory(self, ctx: Context, profile_dir: Path) -> dict:
+        if ctx.private:
+            return {"ok": False, "msg": "Browser data import is disabled in private windows."}
+        bookmarks, history, cookies, encrypted_skipped = _read_browser_profile(profile_dir)
+        store = ctx.store
+        known_bookmarks = {item.get("url") for item in store["bookmarks"]}
+        added_bookmarks = []
+        for item in bookmarks:
+            url = item.get("url", "")
+            if url.startswith(("http://", "https://")) and url not in known_bookmarks:
+                known_bookmarks.add(url)
+                added_bookmarks.append(item)
+        store["bookmarks"] = (store["bookmarks"] + added_bookmarks)[-10000:]
+        known_history = {item.get("url") for item in store["history"]}
+        added_history = []
+        for item in history:
+            url = item.get("url", "")
+            if url.startswith(("http://", "https://")) and url not in known_history:
+                known_history.add(url)
+                added_history.append(item)
+        store["history"] = sorted([*store["history"], *added_history],
+                                  key=lambda item: item.get("time", 0), reverse=True)[:10000]
+        store.save()
+        self.data_changed(store)
+        cookie_store = ctx.profile.cookieStore()
+        for cookie in cookies:
+            cookie_store.setCookie(cookie)
+        message = (f"Imported {len(cookies)} cookies, {len(added_bookmarks)} bookmarks and "
+                   f"{len(added_history)} history entries from {profile_dir.name}.")
+        if encrypted_skipped:
+            message += f" {encrypted_skipped} encrypted cookies could not be unlocked from the source keyring."
+        return {"ok": True, "msg": message, "cookies": len(cookies),
+                "bookmarks": len(added_bookmarks), "history": len(added_history),
+                "encrypted_skipped": encrypted_skipped}
+
+    def import_browser_profile_dialog(self, ctx: Context, parent: QWidget | None = None) -> dict:
+        if ctx.private:
+            return {"ok": False, "msg": "Browser data import is disabled in private windows."}
+        folder = QFileDialog.getExistingDirectory(
+            parent, "Choose a browser profile or browser data folder", str(Path.home()))
+        if not folder:
+            return {"ok": False, "msg": "Import cancelled."}
+        root = Path(folder)
+        profiles = browser_profile_candidates(root)
+        if not profiles:
+            return {"ok": False, "msg": "No Firefox or Chromium browser profile data was found in that folder."}
+        if len(profiles) > 1:
+            labels = [str(path.relative_to(root)) or path.name for path in profiles]
+            selected, accepted = QInputDialog.getItem(parent, "Choose browser profile",
+                                                       "Select the profile to import:", labels, 0, False)
+            if not accepted:
+                return {"ok": False, "msg": "Import cancelled."}
+            profile_dir = profiles[labels.index(selected)]
+        else:
+            profile_dir = profiles[0]
+        return self.import_browser_profile_directory(ctx, profile_dir)
+
+    def offer_initial_browser_import(self, window: "MainWindow") -> None:
+        if window.private:
+            return
+        candidates = installed_browser_profiles()
+        if not candidates:
+            return
+        labels = [f"{name} — {path}" for name, path in candidates]
+        box = QMessageBox(window)
+        box.setWindowTitle("Import browser data")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText("Welcome to RenovoBlue. We found browser profiles on this computer.")
+        box.setInformativeText(
+            "You can transfer available cookies, bookmarks and browsing history now. "
+            "Cookie access may depend on the source browser's system keyring.")
+        import_button = box.addButton("Import browser data", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Skip", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not import_button:
+            return
+        selected, accepted = QInputDialog.getItem(window, "Choose browser profile",
+                                                   "Detected profiles:", labels, 0, False)
+        if not accepted:
+            return
+        _name, profile_dir = candidates[labels.index(selected)]
+        result = self.import_browser_profile_directory(window.ctx, profile_dir)
+        window.toast(result["msg"])
 
     def list_profiles(self) -> list[ProfileStore]:
         out = []
@@ -8725,7 +10389,7 @@ class BrowserApp(QObject):
             return
         if key == "startup" and value not in ("newtab", "restore", "custom"):
             return
-        if key == "edition" and value not in ("legacy", "nightly", "stable"):
+        if key == "edition" and value not in ("legacy", "nightly", "stable", "renovo_legacy"):
             return
         if key == "color" and value not in AVATAR_COLORS:
             return
@@ -8749,30 +10413,38 @@ class BrowserApp(QObject):
         for w in self.windows_of(store):
             w.on_setting_changed(key, sender)
 
+    def native_extension_records(self, ctx: Context, include_online: bool = False) -> list[dict]:
+        window = next((w for w in self.windows if w.ctx is ctx), None)
+        host = getattr(window, "native_extensions", None) if window else None
+        if ctx.private:
+            return []
+        records = {}
+        if host is not None:
+            for extension_id, entry in host.catalog.items():
+                active = host.active.get(extension_id)
+                tools = ([{"index": index, "name": action.text(), "shortcut": action.shortcut().toString(QKeySequence.SequenceFormat.PortableText)}
+                          for index, action in enumerate(active["api"].actions)] if active else [])
+                records[extension_id] = {"id": extension_id, "name": entry["name"],
+                                         "description": entry["description"],
+                                         "installed": host.is_installed(extension_id),
+                                         "downloaded": True, "online": False, "version": "",
+                                         "enabled": host.enabled(extension_id), "actions": tools}
+        if include_online:
+            for extension_id, manifest in NATIVE_EXTENSION_MANIFEST.items():
+                local = records.get(extension_id, {})
+                records[extension_id] = {**local, "id": extension_id,
+                                         "name": manifest["name"],
+                                         "description": manifest["description"],
+                                         "version": manifest["version"], "online": True,
+                                         "downloaded": bool(local),
+                                         "installed": bool(local.get("installed", False)),
+                                         "enabled": bool(local.get("enabled", False)),
+                                         "actions": local.get("actions", [])}
+        return list(records.values())
+
     # internal pages ---------------------------------------------------------
     def serve(self, ctx: Context, host: str, path: str, query: str = ""):
         store = ctx.store
-        if host == "space":
-            if not SPACE_EDITION:
-                return None
-            app_file = Path(__file__).resolve().parent / "awesomespace" / "index.html"
-            try:
-                if not app_file.is_file():
-                    return None
-                html = app_file.read_text(encoding="utf-8")
-            except OSError:
-                return None
-            theme = resolve_theme(store)
-            space_vars = {
-                "bg": theme["bg"], "panel": theme["surface"], "panel2": theme["surface2"],
-                "line": theme["border"], "text": theme["text"], "muted": theme["sub"],
-                "accent": theme["accent"], "accent-soft": rgba(theme["accent"], 0.22),
-                "on-accent": theme["on_accent"], "hover": theme["hover"],
-            }
-            space_css = ":root{" + ";".join(f"--{key}:{value}" for key, value in space_vars.items())
-            space_css += f";color-scheme:{theme['kind']};}}"
-            html = html.replace("/*__AWESOME_THEME__*/", space_css, 1)
-            return html.encode("utf-8"), "text/html; charset=utf-8"
         if host == "about":
             host, path = "settings", "/about"
         if re.fullmatch(r"[a-p]{32}", host):
@@ -8804,16 +10476,10 @@ class BrowserApp(QObject):
         order = sorted(THEMES, key=lambda k: (THEMES[k]["kind"] != "dark", list(THEMES).index(k)))
         if host == "newtab":
             widgets = list(store["widgets"])
-            if SPACE_EDITION and not any(w.get("url") == "awesome://space" for w in widgets):
-                widgets.append({"id": "awesomespace", "name": "AwesomeSpace", "url": "awesome://space"})
-                store.set("widgets", widgets)
-            elif not SPACE_EDITION:
-                clean_widgets = [w for w in widgets if w.get("url") != "awesome://space"]
-                if clean_widgets != widgets:
-                    store.set("widgets", clean_widgets)
             state = {k: store[k] for k in ("name", "color", "theme", "search_engine", "widgets", "wallpaper",
                                            "user_wallpapers", "wallpaper_dim", "wallpaper_blur", "show_clock",
-                                           "show_widgets", "clock_24h", "description", "avatar_emoji", "animations")}
+                                           "show_widgets", "clock_24h", "description", "avatar_emoji", "animations",
+                                           "news_enabled", "news_feeds")}
             state["has_avatar"] = bool(store["avatar_image"])
             state["engines"] = engines
             state["premade"] = [{"id": w[0], "label": w[1]} for w in WALLPAPERS]
@@ -8821,9 +10487,13 @@ class BrowserApp(QObject):
             return render_template(NEWTAB_HTML, store, state), "text/html"
         if host == "settings":
             skip = {"history", "bookmarks", "session", "session_groups", "widgets", "downloads", "user_wallpapers",
-                    "notes", "web_panels", "workspaces", "zoom_by_host", "extensions", "sidebar_order",
-                    "sidebar_panels", "ai_provider", "renovo_ui_version"}
+                    "notes", "web_panels", "workspaces", "zoom_by_host", "extensions", "native_extensions",
+                    "native_extensions_installed",
+                    "catmp_liked", "catmp_enabled", "catmp_loop", "modular_order", "modular_toolbar_order", "modular_sidebar_side",
+                    "modular_find_position", "sidebar_hard_color", "sidebar_order", "sidebar_panels",
+                    "ai_provider", "renovo_ui_version"}
             state = {k: v for k, v in store.data.items() if k not in skip}
+            state["proxy_server"] = self.state.get("proxy_server", "")
             state.update(engines=engines, colors=AVATAR_COLORS, section=path.strip("/"),
                          theme_labels={k: v["label"] for k, v in THEMES.items()},
                          theme_kinds={k: v["kind"] for k, v in THEMES.items()}, theme_order=order,
@@ -8835,7 +10505,9 @@ class BrowserApp(QObject):
                                 ["Mode", "Private" if ctx.private else "Standard"]])
             return render_template(SETTINGS_HTML, store, state), "text/html"
         if host == "extensionstore":
-            return render_template(EXTENSION_STORE_HTML, store, {}), "text/html"
+            return render_template(EXTENSION_STORE_HTML, store,
+                                   {"extensions": self.native_extension_records(ctx, include_online=True),
+                                    "private": ctx.private}), "text/html"
         if host == "extensions":
             recs = []
             if ctx.extensions:
@@ -8843,7 +10515,10 @@ class BrowserApp(QObject):
                     safe_record = {k: v for k, v in r.items() if k != "api_token"}
                     safe_record["icon_url"] = f"{SCHEME}://{r['id']}/{r['icon']}" if r["icon"] else ""
                     recs.append(safe_record)
-            return render_template(EXT_HTML, store, {"extensions": recs, "private": ctx.private}), "text/html"
+            return render_template(EXT_HTML, store,
+                                   {"extensions": recs,
+                                    "native_extensions": self.native_extension_records(ctx),
+                                    "private": ctx.private}), "text/html"
         if host in ("history", "bookmarks", "downloads"):
             state = {"page": host, "history": store["history"][:2000] if not ctx.private else [],
                      "bookmarks": store["bookmarks"], "downloads": ctx.downloads.records()}
@@ -8882,7 +10557,9 @@ def main() -> int:
         raw = {}
     # Safe mode (--safe-mode, or the last run didn't exit cleanly) ignores the hard heap cap.
     safe = "--safe-mode" in sys.argv or bool(raw.get("dirty"))
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", chromium_flags(raw.get("ram") or {}, safe))
+    browser_flags = chromium_flags(raw.get("ram") or {}, safe, raw.get("proxy_server", ""))
+    current_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (current_flags + " " + browser_flags).strip() if current_flags else browser_flags
     register_scheme()
     QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     qapp = QApplication(sys.argv)
@@ -8898,6 +10575,7 @@ def main() -> int:
     urls = [a for a in args if not a.startswith("--") and a != wanted]
 
     profiles = browser.list_profiles()
+    first_run = not profiles
     if not profiles:
         dlg = SetupWizard(first_run=True, logo=browser.logo_icon)
         if not dlg.exec() or not dlg.result_data:
@@ -8908,7 +10586,9 @@ def main() -> int:
     else:
         by_id = {p.id: p for p in profiles}
         store = by_id.get(wanted) or by_id.get(browser.state.get("last")) or profiles[0]
-    browser.open_window(store, private=private, urls=urls or None, restore=True)
+    first_window = browser.open_window(store, private=private, urls=urls or None, restore=True)
+    if first_run and not private:
+        QTimer.singleShot(900, lambda: browser.offer_initial_browser_import(first_window))
     return qapp.exec()
 
 

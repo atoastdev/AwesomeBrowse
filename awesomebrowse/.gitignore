@@ -1,0 +1,4 @@
+/extensions/*.py
+!/extensions/.gitkeep
+__pycache__/
+*.py[cod]

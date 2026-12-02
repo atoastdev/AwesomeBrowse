@@ -1,24 +1,18 @@
-# AwesomeBrowse 2.1.21-Renovo Hotfix
+# AwesomeBrowse 26.112.101-stablebeta-preview-v1
 
-Renovo is the first GA line of AwesomeBrowse 2, built with PyQt6 and Qt WebEngine. This hotfix keeps the sidebar rail separate from its panels, adds a preview page for the upcoming extensions store, and tightens extension package handling.
+RenovoBlue is the next AwesomeBrowse release line, built with PyQt6 and Qt WebEngine. It keeps the Renovo browser's profiles, sidebar, workspaces and Chromium extension compatibility while adding an optional local Python extension system.
 
 ## Features
 
-- Sleek floating-tab interface with 29 themes and matching wallpapers
-- Tab groups and workspaces
-- Chrome extension support (content scripts, storage, i18n)
-- Permission review before installing extensions, isolated extension origins and bounded safe archive extraction
-- Awesome Extensions Store preview at `awesome://extensionstore` (the store itself is coming soon)
-- Built-in RAM limiter with graceful degradation
-- YouTube Music player in the sidebar with a pinnable mini player
-- Reader mode, focus mode, command palette, notes, web panels
-- Selectable Renovo install with optional AwesomeSpace new-tab widgets
-- Wallpaper-backed translucent tabs, address bar, and toolbar pills
-- Hover-to-open sidebar with a setting to pin it visible; bookmarks bar is hidden by default
-- Live downloads pop-up with transfer progress, elapsed time, and speed
-- Print preview with installed-printer selection and PDF output
-- Per-site prompts for notifications, microphones, and cameras, with in-browser notification cards
-- Tab group chips and brief interface animations
+- Floating tabs, keyboard navigation, page find, reader mode, and command palette
+- Illustrated themes and matching wallpapers
+- Tab groups, workspaces, notes, web panels and homepage website widgets
+- Chrome extension compatibility for content scripts, storage and i18n
+- Built-in RAM limiter, disk cache for normal profiles, and profile-scoped privacy settings
+- YouTube Music sidebar player with an optional catMP mini player
+- Optional native Python extensions downloaded from a SHA-256-pinned manifest or installed from a trusted `.py` file
+- Profile import for Chromium-family bookmarks and history, and Firefox bookmarks, history and cookies
+- New RenovoBlue onboarding and a RenovoBlue / RenovoLegacy interface selector
 
 ## System requirements
 
@@ -48,18 +42,11 @@ Arch:
     cd awesomebrowse
     ./install.sh
 
-The installer asks which edition to install before it creates a virtual
-environment. Choose **AwesomeBrowse 2.1.21-Renovo Hotfix** or **AwesomeBrowse
-2.1.21-Renovo Hotfix with AwesomeSpace**. You can also select with
-`./install.sh --edition stable` or `./install.sh --edition space`. The choice
-is saved in the launcher, so it stays active after installation.
+The installer creates an empty `extensions` directory. Public packages include a pinned-hash download manifest but do not bundle the extension `.py` files. Open **Extension Store** and choose **Download** on an extension; AwesomeBrowse checks its SHA-256 hash before installing it for the current profile. Extensions also appear in **Manage extensions**, where they can be enabled, disabled, configured, or uninstalled. This development checkout includes local RenovoBlue extension files on the developer's machine; Git ignores those `.py` modules. Python extensions can access files, profile data, cookies and the network, so only install code from sources you trust.
 
 Run it with:
 
     awesomebrowse
-If that fails:
-
-    python3 awesomebrowse_2.1.21_renovo_hotfix.py
 
 Or with flags:
 
@@ -73,23 +60,17 @@ Or with flags:
     rm ~/.local/share/applications/awesomebrowse.desktop
     rm -rf .venv
 
-Profile data lives at ~/.local/share/AwesomeBrowse2/. Delete that folder
-too if you want to remove everything.
+Profile data lives at `~/.local/share/AwesomeBrowse2/`. Delete that folder too if you want to remove everything.
 
 ## Known limitations
 
-- The hard heap cap relies on Chromium flags honoured by your QtWebEngine
-  build. If your distro patches QtWebEngine, the cap may be silently ignored.
-- Chrome extensions are supported through a compatibility layer (content
-  scripts, chrome.storage, chrome.runtime, chrome.i18n). Anything depending
-  on a background service worker, webRequest blocking, or native messaging
-  will install but stay idle. Review permissions before installing extensions;
-  only install extensions from sources you trust. The Awesome Extensions Store
-  is a placeholder, not a live catalogue.
-- Tab sleeping uses Chromium's Discarded lifecycle state. A tab with unsaved
-  form data can lose that data when slept.
-- CAPTCHA behavior is controlled by each site. Renovo uses Qt WebEngine's native Chromium identity for compatibility and does not bypass site checks.
+- The proxy extension configures HTTP or SOCKS5 proxy routing for the next browser launch. It is not a VPN and does not support proxy credentials.
+- The importer reads Chromium-family bookmarks and history, and Firefox bookmarks, history and cookies. Chromium-family cookies are encrypted by the source browser and are not migrated by this release.
+- Chrome extensions are supported through a compatibility layer (content scripts, chrome.storage, chrome.runtime, chrome.i18n). Extensions that need a background service worker, webRequest blocking, or native messaging will install but those parts remain idle.
+- BrowserBench performance depends on the QtWebEngine build, system graphics drivers and test workload. RenovoBlue uses the installed QtWebEngine Chromium engine.
+- The hard heap cap relies on Chromium flags honoured by your QtWebEngine build. If your distro patches QtWebEngine, the cap may be ignored.
+- Tab sleeping uses Chromium's Discarded lifecycle state. A tab with unsaved form data can lose that data when slept.
+
 ## Licence
 
 GPL-3.0. See LICENSE.
-README_END
