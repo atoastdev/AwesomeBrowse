@@ -1,18 +1,19 @@
-# AwesomeBrowse 26.112.101-stablebeta-preview-v1
+# AwesomeBrowse 26 — 26100-nobackend (build v26.113.850)
 
-RenovoBlue is the next AwesomeBrowse release line, built with PyQt6 and Qt WebEngine. It keeps the Renovo browser's profiles, sidebar, workspaces and Chromium extension compatibility while adding an optional local Python extension system.
+AwesomeBrowse 26 is the first general-availability release of the new RenovoBlue line, built with PyQt6 and Qt WebEngine. It keeps the Renovo browser's profiles, sidebar, workspaces and Chromium extension compatibility while adding an optional local Python extension system.
 
 ## Features
 
 - Floating tabs, keyboard navigation, page find, reader mode, and command palette
 - Illustrated themes and matching wallpapers
 - Tab groups, workspaces, notes, web panels and homepage website widgets
+- Isolated homepage news islands, one glass card per RSS feed, with persistent show/hide settings
 - Chrome extension compatibility for content scripts, storage and i18n
 - Built-in RAM limiter, disk cache for normal profiles, and profile-scoped privacy settings
 - YouTube Music sidebar player with an optional catMP mini player
 - Optional native Python extensions downloaded from a SHA-256-pinned manifest or installed from a trusted `.py` file
 - Profile import for Chromium-family bookmarks and history, and Firefox bookmarks, history and cookies
-- New RenovoBlue onboarding and a RenovoBlue / RenovoLegacy interface selector
+- Refreshed AwesomeBrowse 26 onboarding and a RenovoBlue / RenovoLegacy interface selector
 
 ## System requirements
 
@@ -60,7 +61,7 @@ Or with flags:
     rm ~/.local/share/applications/awesomebrowse.desktop
     rm -rf .venv
 
-Profile data lives at `~/.local/share/AwesomeBrowse2/`. Delete that folder too if you want to remove everything.
+Profile data lives at `~/.local/share/AwesomeBrowse/AwesomeBrowse2/`. Delete that folder too if you want to remove everything.
 
 ## Known limitations
 

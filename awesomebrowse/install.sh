@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — set up AwesomeBrowse RenovoBlue and install a launcher + desktop entry.
+# install.sh — set up AwesomeBrowse 26 and install a launcher + desktop entry.
 #
 # Usage:  ./install.sh
 # Uninstall:
@@ -9,8 +9,8 @@
 set -euo pipefail
 
 APP_SLUG="awesomebrowse"
-ENTRY_POINT="awesomebrowse_26_112_101_stablebeta_preview_v1.py"
-APP_NAME="AwesomeBrowse 26.112.101-stablebeta-preview-v1"
+ENTRY_POINT="awesomebrowse_26100_nobackend_v26_113_850.py"
+APP_NAME="AwesomeBrowse 26"
 if [ "$#" -gt 0 ]; then
     echo "usage: ./install.sh" >&2
     exit 2
@@ -149,7 +149,7 @@ fi
 # ── done ─────────────────────────────────────────────────────────────────
 echo
 echo "✓ $APP_NAME installed"
-echo "  Version:   26.112.101-stablebeta-preview-v1"
+echo "  Version:   26100-nobackend (build v26.113.850)"
 echo
 echo "  Launcher:  $LAUNCHER"
 echo "  Menu entry: $DESKTOP_FILE"

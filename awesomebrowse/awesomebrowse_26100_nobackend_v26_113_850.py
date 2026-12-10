@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-AwesomeBrowse  (26.112.101-stablebeta-preview-v1)
+AwesomeBrowse 26  (26100-nobackend, build v26.113.850)
 A clean, themeable, Chromium-based browser built on Qt WebEngine.
 
     pip install -r requirements.txt   # PyQt6, PyQt6-WebEngine, psutil (QtMultimedia is included with PyQt6)
-    python awesomebrowse_26_112_101_stablebeta_preview_v1.py [url ...] [--private] [--profile ID] [--safe-mode]
+    python awesomebrowse_26100_nobackend_v26_113_850.py [url ...] [--private] [--profile ID] [--safe-mode]
 """
 from __future__ import annotations
 
@@ -61,12 +61,12 @@ from PyQt6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QCompleter, 
                              QCheckBox, QDockWidget, QFileDialog, QFrame, QGraphicsBlurEffect,
                              QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                              QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
-                             QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QTabBar,
+                             QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget, QTabBar,
                              QToolButton, QVBoxLayout, QWidget, QWidgetAction, QDialogButtonBox,
                              QKeySequenceEdit)
 
-APP_NAME = "AwesomeBrowse"
-APP_VERSION = "26.112.101-stablebeta-preview-v1"
+APP_NAME = "AwesomeBrowse 26"
+APP_VERSION = "26100-nobackend (build v26.113.850)"
 SCHEME = "awesome"
 NEWTAB = "awesome://newtab"
 
@@ -293,7 +293,7 @@ SETTING_TYPES = {
     "block_third_party_cookies": bool, "block_trackers": bool, "send_dnt": bool,
     "force_dark_pages": bool, "ask_download_location": bool, "zoom_default": int,
     "wallpaper": str, "wallpaper_dim": int, "wallpaper_blur": int, "show_clock": bool,
-    "show_widgets": bool, "clock_24h": bool,
+    "show_widgets": bool, "clock_24h": bool, "news_enabled": bool, "news_feeds": list,
     "description": str, "accent": str, "avatar_emoji": str, "animations": bool, "smooth_scroll": bool,
     "lazy_restore": bool, "zoom_per_site": bool, "sidebar_open": bool, "sidebar_always_visible": bool,
     "edition": str, "mini_player": bool,
@@ -335,7 +335,7 @@ QToolTip { background: $surface2; color: $text; border: 1px solid $border; paddi
 #toolbar { border-bottom: 1px solid $glass_border; }
 #bookmarkbar { border-top: 1px solid $glass_border; }
 #findbar { background: $surface; border-top: 1px solid $border; }
-QToolButton { background: transparent; border: none; border-radius: 10px; }
+QToolButton { background: transparent; border: none; border-radius: 10px; text-align: center; }
 QToolButton:hover { background: $hover; }
 QToolButton:pressed { background: $border; }
 QToolButton#bm { padding: 0 9px; color: $text; border-radius: 7px; }
@@ -369,12 +369,12 @@ QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: $border; border-radius: 4px; min-height: 30px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
 QDockWidget::title { background: $surface; padding: 6px 12px; border-top: 1px solid $border; }
-QPushButton { background: $surface2; border: 1px solid $border; border-radius: 9px; padding: 9px 20px; }
+QPushButton { background: $surface2; border: 1px solid $border; border-radius: 9px; padding: 9px 20px; text-align: center; }
 QPushButton:hover { background: $hover; }
 QPushButton:disabled { color: $sub; }
-QPushButton[primary="true"] { background: $accent; color: $on_accent; border: none; font-weight: 600; }
+QPushButton[primary="true"] { background: $accent; color: $on_accent; border: 1px solid transparent; font-weight: 600; }
 QPushButton[primary="true"]:disabled { background: $border; color: $sub; }
-QPushButton[ghost="true"] { background: transparent; border: none; color: $sub; }
+QPushButton[ghost="true"] { background: transparent; border: 1px solid transparent; color: $sub; }
 QPushButton[ghost="true"]:hover { color: $text; }
 QPushButton[choice="true"] { padding: 10px 16px; }
 QPushButton[choice="true"]:checked { border: 2px solid $accent; background: $surface; font-weight: 600; }
@@ -425,7 +425,7 @@ QLabel#printHint { color: $sub; }
 QLabel#printSection { color: $sub; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
 QToolButton#printNav { color: #344054; background: #ffffff; border: 1px solid #d4d9e0; border-radius: 8px; }
 QToolButton#printNav:hover { background: #f4f6f8; }
-QFrame#printStage QPushButton { color: #344054; background: #ffffff; border-color: #d4d9e0; }
+QFrame#printStage QPushButton { color: #344054; background: #ffffff; border: 1px solid #d4d9e0; padding: 3px 14px; }
 QFrame#printStage QPushButton:hover { background: #f4f6f8; }
 QDialog#palette { background: transparent; }
 QFrame#palettecard { background: $surface; border: 1px solid $border; border-radius: 16px; }
@@ -1238,7 +1238,8 @@ html,body{margin:0;height:100%}
 body{font:14px/1.5 "Segoe UI Variable Text","Segoe UI",Inter,system-ui,-apple-system,"Noto Sans",Roboto,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
 a{color:var(--accent);text-decoration:none}
 button,input,select{font:inherit;color:inherit}
-.btn{height:34px;padding:0 16px;border-radius:9px;border:1px solid var(--border);background:var(--surface2);cursor:pointer;transition:background .15s}
+button{text-align:center}
+.btn{height:34px;padding:0 16px;border-radius:9px;border:1px solid var(--border);background:var(--surface2);cursor:pointer;transition:background .15s;display:inline-flex;align-items:center;justify-content:center;gap:6px;line-height:1;white-space:nowrap;vertical-align:middle}
 .btn:hover{background:var(--hover)}
 .btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600}
 .btn.primary:hover{filter:brightness(1.08)}
@@ -1284,13 +1285,22 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
 #engmenu button:hover{background:var(--hover)}
 #engmenu button.on{color:var(--accent);font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,96px);gap:22px 18px;justify-content:center;width:min(920px,94vw)}
-.news{display:none;width:min(940px,94vw);margin-top:4px;padding:18px;border:1px solid var(--glass-border);border-radius:20px;background:var(--glass);backdrop-filter:blur(24px) saturate(1.2);box-shadow:0 14px 40px rgba(0,0,0,.2)}
-.news-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}.news-head h2{margin:0;font-size:17px;font-weight:650;flex:1}.news-head small{color:var(--sub)}
-.news-head button,.news-edit{height:30px;padding:0 11px;border:1px solid var(--glass-border);border-radius:9px;background:var(--glass-soft);color:var(--text);cursor:pointer}
-.news-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:9px}
-.news-item{display:block;min-height:78px;padding:12px 13px;border:1px solid var(--glass-border);border-radius:12px;background:var(--glass-soft);color:var(--text);transition:transform .15s,border-color .15s}
-.news-item:hover{transform:translateY(-2px);border-color:var(--accent)}.news-item small{display:block;color:var(--accent);font-size:11px;font-weight:650;margin-bottom:4px}.news-item b{font-size:13px;line-height:1.4;font-weight:550}
-.news-empty{padding:18px;color:var(--sub);text-align:center;font-size:13px}
+.news{display:none;width:min(1040px,94vw);margin-top:4px}
+.news-head{display:flex;align-items:center;gap:12px;margin-bottom:12px;padding:9px 14px;border:1px solid var(--glass-border);border-radius:16px;background:var(--glass);backdrop-filter:blur(24px) saturate(1.2);box-shadow:0 10px 30px rgba(0,0,0,.16)}
+.news-head h2{margin:0;font-size:16px;font-weight:650;flex:1}.news-head small{color:var(--sub)}
+.news-head button,.news-edit,.news-island button{height:30px;padding:0 12px;border:1px solid var(--glass-border);border-radius:9px;background:var(--glass-soft);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;line-height:1;white-space:nowrap}
+.news-head button:hover,.news-edit:hover,.news-island button:hover{border-color:var(--accent);color:var(--accent)}
+.news-islands{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;align-items:start}
+.news-island{display:flex;flex-direction:column;min-width:0;padding:14px;border:1px solid var(--glass-border);border-radius:18px;background:var(--glass);backdrop-filter:blur(24px) saturate(1.2);box-shadow:0 14px 40px rgba(0,0,0,.2);animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
+.news-island-head{display:flex;align-items:center;gap:9px;margin-bottom:8px}
+.news-island-head h3{margin:0;min-width:0;font-size:14px;font-weight:650;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.news-badge{flex:none;min-width:22px;height:22px;padding:0 7px;border-radius:11px;display:inline-flex;align-items:center;justify-content:center;background:var(--accent-soft);color:var(--accent);font-size:11px;font-weight:700}
+.news-island .news-refresh{flex:none;width:30px;padding:0;font-size:15px}
+.news-items{display:flex;flex-direction:column;gap:2px}
+.news-item{display:block;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--text);transition:background .15s,border-color .15s,transform .15s}
+.news-item:hover{background:var(--glass-soft);border-color:var(--glass-border);transform:translateX(2px)}
+.news-item b{display:block;font-size:13px;line-height:1.42;font-weight:550}
+.news-empty{padding:16px;color:var(--sub);text-align:center;font-size:13px;border:1px dashed var(--glass-border);border-radius:12px}
 .tile{position:relative;width:96px;display:flex;flex-direction:column;align-items:center;gap:9px;color:#fff;transition:transform .15s}
 .tile:hover{transform:translateY(-3px)}
 .tile.drag{opacity:.35}
@@ -1366,7 +1376,7 @@ body.noanim *,body.noanim *:before{animation:none!important;transition:none!impo
     <div id="engmenu"></div>
   </form>
   <section class="grid" id="grid"></section>
-  <section id="news" class="news"><header class="news-head"><h2>Top stories</h2><small id="news-status">Loading news…</small><button id="news-refresh" title="Refresh news">↻ Refresh</button></header><div class="news-list" id="news-list"></div></section>
+  <section id="news" class="news"><header class="news-head"><h2>Top stories</h2><small id="news-status">Loading news…</small><button id="news-refresh" title="Refresh all news feeds">↻ Refresh</button></header><div class="news-islands" id="news-list"></div></section>
 </main></div>
 <button class="fab" id="fab"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Customize</button>
 <aside id="panel">
@@ -1403,10 +1413,21 @@ function tick(){const d=new Date(),g=d.getHours();let h=g;const m=String(d.getMi
   h=S.clock_24h?String(h).padStart(2,'0'):(h%12||12);$('#clock').textContent=h+':'+m;
   $('#greet').textContent=(g<5?'Good night':g<12?'Good morning':g<18?'Good afternoon':'Good evening')+', '+S.name}
 function layout(){$('#hero').style.display=S.show_clock?'':'none';$('#grid').style.display=S.show_widgets?'':'none';$('#news').style.display=S.news_enabled?'block':'none'}
-function renderNews(raw){let items=raw;try{if(typeof raw==='string')items=JSON.parse(raw)}catch(e){items=[]}items=Array.isArray(items)?items:[];
-  $('#news-status').textContent=items.length?`${items.length} headlines`:'No headlines loaded';
-  $('#news-list').innerHTML=items.length?items.map(x=>`<a class="news-item" href="${esc(x.url)}" target="_self"><small>${esc(x.source)}</small><b>${esc(x.title)}</b></a>`).join(''):'<div class="news-empty">No headlines yet. Check your connection or edit the RSS feeds in Customize.</div>'}
-function loadNews(){if(!S.news_enabled){$('#news-list').innerHTML='';return}$('#news-status').textContent='Loading news…';ready(()=>bridge.fetchNews(JSON.stringify(S.news_feeds||[])))}
+let newsIslands=[],newsRefreshName=null;
+function renderNews(raw){let data=raw;try{if(typeof raw==='string')data=JSON.parse(raw)}catch(e){data=[]}if(!Array.isArray(data))data=[];
+  let parsed;
+  if(data.length&&data.every(x=>x&&typeof x==='object'&&Array.isArray(x.items))){parsed=data.map(x=>({name:String(x.name||'News'),items:x.items.filter(y=>y&&y.title&&y.url)}))}
+  else{const map=new Map();data.forEach(x=>{if(!x||!x.title||!x.url)return;const n=String(x.source||'News');if(!map.has(n))map.set(n,[]);map.get(n).push(x)});parsed=[...map.entries()].map(([name,items])=>({name,items}))}
+  let islands;
+  if(newsRefreshName!==null){const fresh=parsed[0],at=newsIslands.findIndex(x=>x.name===newsRefreshName);if(fresh&&at>=0)newsIslands[at]=fresh;newsRefreshName=null;islands=newsIslands.slice()}
+  else{newsIslands=parsed.slice();islands=parsed}
+  const total=islands.reduce((a,x)=>a+x.items.length,0);
+  $('#news-status').textContent=total?`${total} headline${total===1?'':'s'}`:'No headlines loaded';
+  if(!islands.length){$('#news-list').innerHTML='<div class="news-empty" style="grid-column:1/-1">No news feeds yet. Add RSS feeds in Customize to build your own news islands.</div>';return}
+  $('#news-list').innerHTML=islands.map((feed,i)=>`<article class="news-island" style="animation-delay:${i*45}ms"><header class="news-island-head"><h3 title="${esc(feed.name)}">${esc(feed.name)}</h3><span class="news-badge">${feed.items.length}</span><button class="news-refresh" type="button" title="Refresh ${esc(feed.name)}">&#8635;</button></header><div class="news-items">${feed.items.length?feed.items.map(x=>`<a class="news-item" href="${esc(x.url)}" target="_self" title="${esc(x.title)}"><b>${esc(x.title)}</b></a>`).join(''):'<div class="news-empty">No stories right now.</div>'}</div></article>`).join('');
+  $('#news-list').querySelectorAll('.news-refresh').forEach((b,i)=>b.onclick=()=>refreshIsland(islands[i]&&islands[i].name))}
+function loadNews(){if(!S.news_enabled){$('#news-list').innerHTML='';$('#news-status').textContent='News hidden';return}newsRefreshName=null;$('#news-status').textContent='Loading news…';ready(()=>bridge.fetchNews(JSON.stringify(S.news_feeds||[])))}
+function refreshIsland(name){if(!name||!S.news_enabled)return loadNews();const feed=(S.news_feeds||[]).find(x=>x.name===name);if(!feed)return loadNews();newsRefreshName=name;$('#news-status').textContent='Refreshing '+name+'…';ready(()=>bridge.fetchNews(JSON.stringify([feed])))}
 const eng=()=>S.engines.find(e=>e.id===S.search_engine)||S.engines[0];
 function looksUrl(t){return /^(https?|file|awesome):\/\//i.test(t)||(!/\s/.test(t)&&(/^[^\s\/]+\.[a-z]{2,}([\/?#:].*)?$/i.test(t)||/^localhost(:\d+)?([\/?#].*)?$/i.test(t)))}
 function go(t){t=t.trim();if(!t)return;let u;if(looksUrl(t))u=/^[a-z]+:\/\//i.test(t)?t:'https://'+t;else u=eng().url.replace('%s',encodeURIComponent(t));location.href=u}
@@ -1444,7 +1465,7 @@ $('#mf').onsubmit=e=>{e.preventDefault();let u=$('#mu').value.trim(),n=$('#mn').
 function renderWps(){const el=$('#wps');
   const items=[{id:'auto',label:'Match my theme',user:false}].concat(S.premade.map(p=>({id:p.id,label:p.label,user:false})),S.theme_walls.map(p=>({id:p.id,label:p.label+' theme',user:false})),S.user_wallpapers.map(f=>({id:'user:'+f,label:'Imported',user:true})));
   el.innerHTML=items.map(i=>`<div class="wp ${S.wallpaper===i.id?'sel':''}" data-id="${esc(i.id)}" title="${esc(i.label)}" style="${isVid(i.id)?'background:linear-gradient(135deg,#1b1b2a,#4b3f72);display:grid;place-items:center;color:#fff;font-size:12px':`background-image:url('${wpUrl(i.id)}')`}">${isVid(i.id)?'&#9654; Live':''}${i.user?'<button class="x" data-del="1">&times;</button>':''}</div>`).join('')+`<div class="wp imp" id="imp">Import image<br>or live video</div>`;
-  el.querySelectorAll('.wp[data-id]').forEach(d=>d.onclick=e=>{if(e.target.dataset.del){const f=d.dataset.id.slice(5);ready(()=>bridge.removeWallpaper(f));S.user_wallpapers=S.user_wallpapers.filter(x=>x!==f);if(S.wallpaper===d.dataset.id){S.wallpaper='aurora';paintWall()}renderWps();return}
+  el.querySelectorAll('.wp[data-id]').forEach(d=>d.onclick=e=>{if(e.target.dataset.del){const f=d.dataset.id.slice(5);ready(()=>bridge.removeWallpaper(f));S.user_wallpapers=S.user_wallpapers.filter(x=>x!==f);if(S.wallpaper===d.dataset.id){S.wallpaper='auto';paintWall()}renderWps();return}
     set('wallpaper',d.dataset.id);paintWall();renderWps()});
   $('#imp').onclick=()=>ready(()=>bridge.pickWallpaper(r=>{if(!r)return;const o=JSON.parse(r);if(o.error){alert(o.error);return}S.wallpaper=o.wallpaper;S.user_wallpapers=o.user_wallpapers;paintWall();renderWps()}))}
 function bind(id,key,fx){const el=$(id);el.checked=!!S[key];el.onchange=()=>{set(key,el.checked);fx&&fx()}}
@@ -1577,7 +1598,7 @@ kbd{font:12px ui-monospace,Consolas,monospace;background:var(--surface2);border:
 
 <section class="sec" data-s="experimental"><h2>Advanced</h2>
  <div class="card"><h3>Interface and features</h3>
-  <div class="row"><div class="t"><b>Browser version and look</b><small>RenovoBlue is the current stable beta preview. RenovoLegacy keeps the earlier 2.1.21 browser look.</small></div><select data-key="edition"><option value="stable">26.112.101-stablebeta-preview-v1</option><option value="renovo_legacy">2.1.21-RenovoLegacy</option></select></div>
+  <div class="row"><div class="t"><b>Browser version and look</b><small>AwesomeBrowse 26 is the current general-availability release. RenovoLegacy keeps the earlier 2.1.21 browser look.</small></div><select data-key="edition"><option value="stable">26100-nobackend (build v26.113.850)</option><option value="renovo_legacy">2.1.21-RenovoLegacy</option></select></div>
   <div class="row"><div class="t"><b>Animations</b><small>Tab open and close, tab switching, panels and the new tab page. Turn off for a flatter, snappier feel.</small></div><label class="switch"><input type="checkbox" data-key="animations"><span></span></label></div>
   <div class="row"><div class="t"><b>Smooth scrolling</b><small>Takes effect on the next page load.</small></div><label class="switch"><input type="checkbox" data-key="smooth_scroll"><span></span></label></div>
   <div class="row"><div class="t"><b>Load restored tabs on demand</b><small>After a restart, tabs load only when you open them. Much faster startup and lower memory.</small></div><label class="switch"><input type="checkbox" data-key="lazy_restore"><span></span></label></div>
@@ -1587,7 +1608,7 @@ kbd{font:12px ui-monospace,Consolas,monospace;background:var(--surface2);border:
   <div class="row"><div class="t"><b>Keep sidebar rail visible</b><small>Keep the thin icon rail on screen. Its panels still open and close when selected.</small></div><label class="switch"><input type="checkbox" data-key="sidebar_always_visible"><span></span></label></div></div>
 </section>
 
-<section class="sec" data-s="about"><h2>About AwesomeBrowse RenovoBlue</h2>
+<section class="sec" data-s="about"><h2>About AwesomeBrowse 26</h2>
  <div class="card"><table class="sc" id="about"></table></div>
  <div class="card"><h3>Keyboard shortcuts</h3><table class="sc">
  <tr><td>New tab / close tab / reopen</td><td><kbd>Ctrl</kbd> <kbd>T</kbd> &nbsp; <kbd>Ctrl</kbd> <kbd>W</kbd> &nbsp; <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd></td></tr>
@@ -2730,6 +2751,7 @@ class Bridge(QObject):
         box.setInformativeText("Its bookmarks, history, cookies and sign-ins will be permanently removed from this device.")
         box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Yes).setText("Delete profile")
         if box.exec() == QMessageBox.StandardButton.Yes:
             QTimer.singleShot(0, lambda: self.app.delete_profile(store))
 
@@ -2852,12 +2874,14 @@ class Bridge(QObject):
                 reply.deleteLater()
                 remaining -= 1
                 if remaining == 0 and request_id == self._news_request_id:
-                    flattened = [item for feed_items in results for item in feed_items][:30]
-                    self.newsReady.emit(json.dumps(flattened, ensure_ascii=False))
+                    # Keep feeds separate so each one can render as its own news island.
+                    islands = [{"name": feed.get("name") or "News", "items": results[index][:8]}
+                               for index, feed in enumerate(feeds)]
+                    self.newsReady.emit(json.dumps(islands, ensure_ascii=False))
 
         for index, feed in enumerate(feeds):
             request = QNetworkRequest(self._feed_url(feed["url"]))
-            request.setRawHeader(b"User-Agent", b"AwesomeBrowse/26.112.101")
+            request.setRawHeader(b"User-Agent", b"AwesomeBrowse/26.113.850")
             reply = self._news_network.get(request)
             timeout = QTimer(reply)
             timeout.setSingleShot(True)
@@ -2897,6 +2921,11 @@ class Bridge(QObject):
             if len(feeds) > 8:
                 return json.dumps({"ok": False, "msg": "Keep no more than 8 homepage feeds."})
         self.ctx.store.set("news_feeds", feeds)
+        for window in self.ctx.app.windows_of(self.ctx.store):
+            for view in window.tab_views():
+                if (view.url().scheme() == SCHEME and view.url().host() == "newtab"
+                        and view.page() is not self.page):
+                    view.reload()
         return json.dumps({"ok": True, "msg": f"Saved {len(feeds)} homepage feeds.", "feeds": feeds})
 
     @pyqtSlot(str, result=str)
@@ -3128,7 +3157,7 @@ class Bridge(QObject):
             self._native_download_result(extension_id, False, "Google Drive returned an untrusted download address.")
             return
         request = QNetworkRequest(url)
-        request.setRawHeader(b"User-Agent", b"AwesomeBrowse/26.112.101")
+        request.setRawHeader(b"User-Agent", b"AwesomeBrowse/26.113.850")
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
         reply = self._extension_network.get(request)
@@ -3854,7 +3883,7 @@ class PrintPreviewDialog(QDialog):
         self.previous.setToolTip("Previous page")
         self.page_number = QSpinBox()
         self.page_number.setRange(1, 1)
-        self.page_number.setFixedWidth(62)
+        self.page_number.setFixedSize(62, 30)
         self.page_total = QLabel("of 0 pages")
         self.page_total.setObjectName("printHint")
         self.next = QToolButton()
@@ -5593,10 +5622,12 @@ class DownloadsPopup(QFrame):
         self.scroll.setObjectName("downloadScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setMinimumHeight(0)
         self.scroll.viewport().setAutoFillBackground(False)
         self.rows = QWidget()
         self.rows.setObjectName("downloadRows")
+        self.rows.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.rows_layout = QVBoxLayout(self.rows)
         self.rows_layout.setContentsMargins(0, 0, 0, 0)
         self.rows_layout.setSpacing(7)
@@ -5667,10 +5698,13 @@ class DownloadsPopup(QFrame):
         name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         name.setWordWrap(False)
         name.setMinimumWidth(0)
+        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         card._name_label = name
         lay.addWidget(name)
         details = QLabel()
         details.setObjectName("muted")
+        details.setMinimumWidth(0)
+        details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         card._details_label = details
         lay.addWidget(details)
         card._progress_bar = None
@@ -5713,9 +5747,10 @@ class DownloadsPopup(QFrame):
         return card
 
     def _update_row(self, card: QFrame, record: dict) -> None:
+        avail = max(120, self.width() - 70)
         full_name = record.get("name") or "Download"
         card._name_label.setText(QFontMetrics(card._name_label.font()).elidedText(
-            full_name, Qt.TextElideMode.ElideMiddle, max(120, self.width() - 68)))
+            full_name, Qt.TextElideMode.ElideMiddle, avail))
         card._name_label.setToolTip(full_name)
         state = record.get("state", "failed")
         received, total = record.get("received", 0), record.get("total", 0)
@@ -5730,7 +5765,9 @@ class DownloadsPopup(QFrame):
             meta = "Cancelled"
         else:
             meta = "Download failed"
-        card._details_label.setText(meta)
+        card._details_label.setToolTip(meta)
+        card._details_label.setText(QFontMetrics(card._details_label.font()).elidedText(
+            meta, Qt.TextElideMode.ElideRight, avail))
         progress = card._progress_bar
         if progress is not None:
             if total:
@@ -7597,6 +7634,10 @@ class MainWindow(QMainWindow):
             self.toast("Restart AwesomeBrowse to apply the cookie change")
         elif key in ("wallpaper", "wallpaper_dim", "wallpaper_blur"):
             self.wallpaper_layer.set_wallpaper()
+        elif key in ("show_clock", "show_widgets", "clock_24h", "news_enabled"):
+            for v in self.tab_views():
+                if v.url().scheme() == SCHEME and v.url().host() == "newtab" and v.page() is not sender:
+                    v.reload()
         elif key == "sidebar_always_visible":
             if self.store[key] and self.sidebar.is_open:
                 self.sidebar.set_open(False)
@@ -7690,9 +7731,6 @@ class MainWindow(QMainWindow):
         return view
 
     def new_tab(self) -> None:
-        self.add_tab(None, after_current=False).setFocus()
-
-    def new_tab(self) -> None:
         v = self.add_tab(None, after_current=False)
         v.setFocus()
 
@@ -7703,10 +7741,26 @@ class MainWindow(QMainWindow):
             self.current_view().load(QUrl(url))
 
     def open_internal(self, path: str) -> None:
+        path = path.strip("/")
         url = f"{SCHEME}://{path}"
+        host, _sep, sub = path.partition("/")
+        target = QUrl(url)
+        existing = None
+        for view in self.tab_views():
+            current = view.url()
+            if current.scheme() != SCHEME or current.host() != host:
+                continue
+            if host == "settings" or current.path().strip("/") == sub:
+                existing = view
+                break
+        if existing is not None:
+            if existing.url().toString().rstrip("/") != url.rstrip("/"):
+                existing.load(target)
+            self.select_view(existing)
+            return
         v = self.current_view()
         if v and v.url().toString().rstrip("/") == NEWTAB:
-            v.load(QUrl(url))
+            v.load(target)
         else:
             self.add_tab(url)
 
@@ -7756,11 +7810,6 @@ class MainWindow(QMainWindow):
             cur = self.view_at(self.tabbar.currentIndex())
             if cur is not None:
                 self.on_tab_changed(self.tabbar.currentIndex())
-
-    def reopen_tab(self) -> None:
-        if self.closed_tabs:
-            url, pinned = self.closed_tabs.pop()
-            self.add_tab(url, pinned=pinned)
 
     def reopen_tab(self) -> None:
         if self.closed_tabs:
@@ -9761,18 +9810,28 @@ class VersionCard(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 12, 18, 12)
-        lay.setSpacing(2)
-        head = QLabel(f"{title}" + (f"   {tag}" if tag else ""))
+        lay.setSpacing(4)
+        head_row = QHBoxLayout()
+        head_row.setSpacing(10)
+        head = QLabel(title)
         f = head.font()
         f.setPixelSize(16)
         f.setBold(True)
         head.setFont(f)
+        head.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        head_row.addWidget(head, 1)
+        if tag:
+            badge = QLabel(tag)
+            badge.setObjectName("badge")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            head_row.addWidget(badge, 0)
+        lay.addLayout(head_row)
         body = QLabel(desc)
         body.setWordWrap(True)
         body.setObjectName("muted")
-        for w in (head, body):
-            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            lay.addWidget(w)
+        body.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        lay.addWidget(body)
 
 
 WIZ_LINKS = [
@@ -9812,11 +9871,22 @@ class SetupWizard(QDialog):
 
         # 0 intro
         w, l = self._page()
-        l.addWidget(self._h1("Welcome to RenovoBlue!"), 0, Qt.AlignmentFlag.AlignHCenter)
-        l.addWidget(self._lead("A faster, keyboard-friendly browser with built-in privacy controls, illustrated themes, tab workspaces and a local Python extension system."),
-                    0, Qt.AlignmentFlag.AlignHCenter)
+        headline = self._h1("Welcome to AwesomeBrowse 26!")
+        headline.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lead = self._lead("The first general-availability release of AwesomeBrowse 26: a faster, keyboard-friendly browser with built-in privacy controls, illustrated themes, tab workspaces and a local Python extension system.")
+        lead.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lead.setFixedWidth(680)
+        build = QLabel(f"{APP_VERSION}  ·  General availability")
+        build.setObjectName("badge")
+        build.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hero = QVBoxLayout()
+        hero.setSpacing(8)
+        hero.addWidget(headline, 0, Qt.AlignmentFlag.AlignHCenter)
+        hero.addWidget(lead, 0, Qt.AlignmentFlag.AlignHCenter)
+        hero.addWidget(build, 0, Qt.AlignmentFlag.AlignHCenter)
+        l.addLayout(hero)
         l.addSpacing(10)
-        self.intro_preview = LookPreview(self.theme, sparkles=True, height=330)
+        self.intro_preview = LookPreview(self.theme, sparkles=True, height=300)
         l.addWidget(self.intro_preview)
         l.addStretch(1)
 
@@ -9947,11 +10017,11 @@ class SetupWizard(QDialog):
         # 4 version
         w, l = self._page()
         l.addWidget(self._h1("Choose your Renovo version"))
-        l.addWidget(self._lead("Choose the current RenovoBlue stable beta preview or keep the RenovoLegacy interface. You can switch in Settings later."))
+        l.addWidget(self._lead("Choose the AwesomeBrowse 26 general-availability release or keep the RenovoLegacy interface. You can switch in Settings later."))
         l.addSpacing(10)
         self.version_group = QButtonGroup(self)
         for key, title, desc, tag in (
-                ("stable", "26.112.101-stablebeta-preview-v1", "The RenovoBlue stable beta preview with polished tabs, illustrated themes, page tools, keyboard shortcuts and verified downloadable Python extensions.", "Recommended"),
+                ("stable", "26100-nobackend (build v26.113.850)", "The first general-availability release of AwesomeBrowse 26, with polished tabs, illustrated themes, page tools, keyboard shortcuts, isolated news islands and verified downloadable Python extensions.", "GA"),
                 ("renovo_legacy", "2.1.21-RenovoLegacy", "The familiar Renovo 2.1.21 browser look, kept available for profiles that prefer the previous interface.", "")):
             card = VersionCard(title, desc, tag)
             card.setChecked(key == "stable")
@@ -10249,7 +10319,7 @@ class BrowserApp(QObject):
         box = QMessageBox(window)
         box.setWindowTitle("Import browser data")
         box.setIcon(QMessageBox.Icon.Information)
-        box.setText("Welcome to RenovoBlue. We found browser profiles on this computer.")
+        box.setText("Welcome to AwesomeBrowse 26. We found browser profiles on this computer.")
         box.setInformativeText(
             "You can transfer available cookies, bookmarks and browsing history now. "
             "Cookie access may depend on the source browser's system keyring.")
